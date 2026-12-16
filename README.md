@@ -64,7 +64,12 @@ On Raspberry Pi OS Lite, copy the `pi/` folder over and run:
 sudo ./setup.sh CHANNEL SERVER        # e.g. sudo ./setup.sh 3 10.0.10.5
 ```
 
-The Pi then plays `http://SERVER:8000+CHANNEL/` on its composite output from boot. `--readonly` makes the SD card read-only, so pulling the power can't corrupt it. Settings are in `tvchannel.conf`.
+The Pi then plays `http://SERVER:8000+CHANNEL/` on its composite output from boot, and shows colour bars whenever the channel isn't playing. Options:
+
+- `--readonly` makes the SD card read-only, so pulling the power can't corrupt it.
+- `--no-console` keeps the Linux text console off the screen altogether (on every output, HDMI too); `--console` brings it back. SSH works either way.
+
+Settings are in `tvchannel.conf`.
 
 ## Command-line help
 

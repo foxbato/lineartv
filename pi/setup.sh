@@ -1,7 +1,7 @@
 #!/bin/bash
 # Turn a fresh Raspberry Pi OS Lite install into a channel box.
 #
-#   sudo ./setup.sh CHANNEL SERVER [--readonly]
+#   sudo ./setup.sh CHANNEL SERVER [--readonly] [--no-console | --console]
 #   e.g. sudo ./setup.sh 3 10.0.10.5     -> plays http://10.0.10.5:8003/
 #
 # Run it from the folder holding tvchannel.sh, tvchannel.service and
@@ -12,18 +12,32 @@
 # vanish at reboot), so pulling the power can't corrupt the SD card. Do it
 # last, once the box works. The boot partition stays writable, so
 # tvchannel.conf can still be edited. To undo: sudo raspi-config nonint do_overlayfs 1
+#
+# --no-console keeps the Linux text console off the screen altogether: black
+# from power-on until the channel (or its colour bars) starts, no rainbow
+# splash. It applies to every output, HDMI too. SSH works as always.
+# --console puts the console back (or delete fbcon=map:9 from cmdline.txt on
+# the SD card from a PC).
 set -euo pipefail
 
 die() { echo "setup: $*" >&2; exit 1; }
 
 [ "$EUID" -eq 0 ] || die "run with sudo"
-USAGE="usage: sudo $0 CHANNEL(1-254) SERVER [--readonly]"
+USAGE="usage: sudo $0 CHANNEL(1-254) SERVER [--readonly] [--no-console | --console]"
 CH="${1:-}"
 SERVER="${2:-}"
 [[ "$CH" =~ ^[0-9]+$ ]] && (( CH >= 1 && CH <= 254 )) || die "$USAGE"
 [[ "$SERVER" =~ ^[A-Za-z0-9._-]+$ ]] || die "$USAGE"
 READONLY=0
-[ "${3:-}" = "--readonly" ] && READONLY=1
+NOCONSOLE=""          # 1: hide the console, 0: show it again, "": leave as it is
+for arg in "${@:3}"; do
+    case "$arg" in
+        --readonly)   READONLY=1 ;;
+        --no-console) NOCONSOLE=1 ;;
+        --console)    NOCONSOLE=0 ;;
+        *)            die "$USAGE" ;;
+    esac
+done
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 for f in tvchannel.sh tvchannel.service tvchannel.conf; do
@@ -83,6 +97,28 @@ done
 grep -qE "(^| )quiet( |$)" "$CMDLINE" || sed -i "1 s|\$| quiet|" "$CMDLINE"
 grep -qE "(^| )loglevel=" "$CMDLINE" || sed -i "1 s|\$| loglevel=3|" "$CMDLINE"
 grep -qE "(^| )logo.nologo( |$)" "$CMDLINE" || sed -i "1 s|\$| logo.nologo|" "$CMDLINE"
+
+# --- --no-console / --console ------------------------------------------------
+if [ "$NOCONSOLE" = "1" ]; then
+    # kernel messages to a console that's never shown, and the text console
+    # mapped to a display that doesn't exist, so it never draws on the TV
+    if grep -qE "(^| )console=tty[0-9]+( |$)" "$CMDLINE"; then
+        sed -i -E "1 s/(^| )console=tty[0-9]+( |$)/\1console=tty3\2/" "$CMDLINE"
+    else
+        sed -i "1 s|\$| console=tty3|" "$CMDLINE"
+    fi
+    grep -qE "(^| )fbcon=" "$CMDLINE" || sed -i "1 s|\$| fbcon=map:9|" "$CMDLINE"
+    grep -qE '^disable_splash=1' "$CFG" || addline "disable_splash=1"
+    echo "setup: console hidden (from the next boot)"
+elif [ "$NOCONSOLE" = "0" ]; then
+    sed -i -E "1 s/(^| )console=tty3( |$)/\1console=tty1\2/; 1 s/ ?fbcon=map:9//" "$CMDLINE"
+    sed -i -E '/^disable_splash=1$/d' "$CFG"
+    # drop an [all] heading left with nothing under it at the end of config.txt
+    while [ -s "$CFG" ] && { [ "$(tail -n 1 "$CFG")" = "[all]" ] || [ -z "$(tail -n 1 "$CFG")" ]; }; do
+        sed -i '$ d' "$CFG"
+    done
+    echo "setup: console shown again (from the next boot)"
+fi
 
 # --- service user and files -------------------------------------------------
 if ! id tv >/dev/null 2>&1; then
