@@ -1,0 +1,32 @@
+# SERVER side: nightly day-file build for all channels (run by linear-build.timer).
+# For each enabled channel: regenerates a season due to start within a week,
+# builds today's file if missing, builds tomorrow's, deletes yesterday's.
+# Channels are built one after another (NVENC limits how many encodes a
+# consumer GPU runs at once).
+#
+# It builds every enabled channel (channels.py), so this file never needs
+# editing when channels change. Put the database password in
+# /etc/lineartv.env (see below), then:
+#   sudo cp linear-build.service linear-build.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now linear-build.timer
+# Run it now by hand:  sudo systemctl start linear-build
+# Logs:                journalctl -u linear-build
+#
+# /etc/lineartv.env (sudo chmod 600 /etc/lineartv.env):
+#   LINEARTV_SQLITE=/var/lib/lineartv/lineartv.db     (SQLite)
+# or, for MariaDB:
+#   LINEARTV_DB_PASS=yourpassword
+
+[Unit]
+Description=Linear TV nightly day-file build
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=lineartv
+EnvironmentFile=/etc/lineartv.env
+WorkingDirectory=/opt/lineartv
+ExecStart=/usr/bin/python3 -u /opt/lineartv/playout.py nightly
+Nice=10

@@ -1,0 +1,29 @@
+# SERVER side: send program listings to EPG Jr. (the Prevue-style guide
+# running in AriX's patched Atari800 emulator), run by linear-guide.timer.
+# Each run exports the next 2 days of every enabled channel as XMLTV,
+# converts it with PrevueCLI and sends it to the emulator over TCP.
+#
+# Edit the two settings below (the guide machine's address, and where you
+# unpacked PrevueCLI), then:
+#   sudo cp linear-guide.service linear-guide.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now linear-guide.timer
+# Run it now by hand:  sudo systemctl start linear-guide
+# Logs:                journalctl -u linear-guide
+#
+# Uses the same /etc/lineartv.env as linear-build (LINEARTV_DB_PASS=...).
+
+[Unit]
+Description=Linear TV guide listings to EPG Jr.
+Wants=network-online.target
+After=network-online.target linear-build.service
+
+[Service]
+Type=oneshot
+User=lineartv
+EnvironmentFile=/etc/lineartv.env
+Environment=EPGJR_HOST=192.168.1.40
+Environment=PREVUECLI=/opt/prevuecli/PrevueCLI
+WorkingDirectory=/opt/lineartv
+ExecStart=/usr/bin/python3 -u /opt/lineartv/guide.py epgjr --host ${EPGJR_HOST} --prevuecli ${PREVUECLI}
+TimeoutStartSec=10min

@@ -1,0 +1,1666 @@
+#!/usr/bin/python3
+"""Linear TV playout: build the day files from the schedule and put the channels on air.
+
+    python3 playout.py serve                         serve every enabled channel (the service)
+    python3 playout.py serve CHANNEL [PORT]          serve one channel over HTTP (Pis pull it)
+    python3 playout.py build CHANNEL YYYY-MM-DD      build one day file
+    python3 playout.py nightly [CHANNEL...]          build tomorrow, delete yesterday
+                                                     (every enabled channel if none given)
+
+Channels are set up with channels.py, content added with addcontent.py, the
+schedule made with schedule.py; shared pieces are in lineartv.py.
+"""
+import io
+import json
+import os
+import re
+import glob
+import random
+import subprocess
+import time
+import queue
+import shutil
+import socket
+import threading
+from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from pymediainfo import MediaInfo
+
+from lineartv import (dbquery, dbexec, LOUD_TARGET, loudtarget, MEDIA_ROOT, FRAME, DAYNAMES, chanstr, dayschedule, enabledchannels,
+                      tstofloat, getlen, gettablelen, gettime, getchannel, logogeometry, catset, adtags,
+                      WIDE_DEFAULT, videogeometry, widemode, widefilters, langcode)
+
+
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+ar = "4:3"
+
+
+DAYSECONDS = 86400
+
+# ---------------------------------------------------------------------------
+# Content lookups
+# ---------------------------------------------------------------------------
+def getseg(id):
+    return dbquery('SELECT segments FROM content WHERE id = %s', (id,))
+
+
+def gettimeslotlen(id):
+    result = dbquery("SELECT timeslotlen FROM content WHERE id = %s", (id,))
+    return float(result[0][0])
+
+
+def loadshow(id):
+    """An item's parts as segtable rows. One whose breaks haven't been found
+    yet (segments 'autogen': autogen found none, or hasn't run) airs whole, as
+    one part; a part that isn't start-end is left out with an ERROR line."""
+    rows = getseg(id)
+    raw = (rows[0][0] or "").strip() if rows else ""
+    if raw.lower() == "autogen":
+        info = getclipinfo(id)
+        path = info[1] if info else None
+        if not path or not os.path.isfile(path):
+            return [["show", id, "0-0"]]           # buildday reports the missing file
+        length = gettime(path)
+        if not length:
+            print(f"buildday: ERROR: content {id}: can't read the length of {path}")
+            return []
+        print(f"buildday: WARNING: content {id}: its breaks haven't been found (segments 'autogen'), "
+              f"so it airs whole with no breaks inside it")
+        return [["show", id, f"0.000-{float(length):.3f}"]]
+    out = []
+    for seg in raw.split(";"):
+        seg = seg.strip()
+        if not seg:
+            continue
+        try:
+            a, b = seg.replace(" ", "").split("-")
+            ok = tstofloat(b) > tstofloat(a)
+        except ValueError:
+            ok = False
+        if not ok:
+            print(f"buildday: ERROR: content {id}: part '{seg}' isn't start-end; left out")
+            continue
+        out.append(["show", id, seg])
+    return out
+
+
+OP_PLACES = ("before", "break", "cold")     # OP: before part 1 / before part 1 with a break / after part 1
+ED_PLACES = ("after", "final")              # ED: right after the last part / after the final break
+
+
+def themes(contentid):
+    """The OP and ED for an airing: ((op id, segment) or None, (ed id, segment)
+    or None, op place, ed place). An episode's own choice (a clip id, or 0 for
+    none) wins over its show's; NULL means the show's. Clips that are missing
+    or have no segments are skipped."""
+    rows = dbquery("SELECT type, showid, opid, edid FROM content WHERE id = %s", (contentid,))
+    if not rows:
+        return None, None, "before", "after"
+    ctype, showid, opid, edid = rows[0]
+    show = (dbquery("SELECT opid, edid, opplace, edplace FROM shows WHERE id = %s", (showid,))
+            if ctype == "show" and showid is not None else [])
+    sop, sed, oplace, eplace = show[0] if show else (None, None, None, None)
+    opid = sop if opid is None else opid
+    edid = sed if edid is None else edid
+
+    def clip(cid, want):
+        if not cid:
+            return None
+        row = dbquery("SELECT type, segments FROM content WHERE id = %s", (cid,))
+        if not row or row[0][0] != want or not row[0][1] or not row[0][1].strip() or row[0][1].strip() == "autogen":
+            print(f"buildday: WARNING: {want.upper()} clip #{cid} is missing or has no segments; left out")
+            return None
+        return cid, row[0][1].strip()
+    return (clip(opid, "op"), clip(edid, "ed"),
+            oplace if oplace in OP_PLACES else "before", eplace if eplace in ED_PLACES else "after")
+
+
+def addthemes(segtable, contentid, slotlen, title=""):
+    """Put the OP and ED into an airing's segtable (see themes). A part marked
+    "join" runs straight into the next one with no commercial break between.
+    If the episode with its OP and ED is longer than the slot, they're left out
+    and an error is logged. Returns what was added, for the log."""
+    op, ed, oplace, eplace = themes(contentid)
+    if not op and not ed:
+        return ""
+    extra = (sum(getlen(part) for part in op[1].split(";")) if op else 0) + \
+            (sum(getlen(part) for part in ed[1].split(";")) if ed else 0)
+    if gettablelen(segtable) + extra > slotlen + FRAME:
+        print(f"buildday: ERROR: {title or contentid} with its {'OP and ED' if op and ed else 'OP' if op else 'ED'} "
+              f"is {gettablelen(segtable) + extra:.1f}s, longer than its {slotlen:.0f}s slot: "
+              f"aired without them")
+        return ""
+    if op:
+        clip = [["op", op[0], part.strip(), "join"] for part in op[1].split(";") if part.strip()]
+        if oplace == "break":
+            clip[-1] = clip[-1][:3]                      # a break after the OP
+        if oplace == "cold" and len(segtable) > 1:
+            segtable[0] = segtable[0][:3] + ["join"]     # part 1 runs into the OP, the OP into part 2
+            segtable[1:1] = clip
+        else:
+            segtable[0:0] = clip
+    if ed:
+        clip = [["ed", ed[0], part.strip(), "join"] for part in ed[1].split(";") if part.strip()]
+        if eplace == "after":
+            last = max(i for i, s in enumerate(segtable) if s[0] == "show")
+            segtable[last] = segtable[last][:3] + ["join"]   # the last part runs into the ED
+            clip[-1] = clip[-1][:3]                          # the final break after the ED
+        segtable.extend(clip)                                # "final": ED last, nothing after it
+    return (" with " + " and ".join(x for x in (f"OP ({oplace})" if op else "", f"ED ({eplace})" if ed else "") if x))
+
+
+_MISSING = set()
+
+
+def present(rows, ctype):
+    """Rows (id, segments, category, sourcepath) whose file exists, without the
+    path; a missing one is warned about once per build and never picked."""
+    out = []
+    for cid, segs, cat, path in rows:
+        if path and os.path.isfile(path):
+            out.append((cid, segs, cat))
+        elif cid not in _MISSING:
+            _MISSING.add(cid)
+            print(f"buildday: ERROR: {ctype} #{cid}: file missing ({path}); not used")
+    return out
+
+
+def getcoms():
+    """(id, segments, categories) for every commercial whose file is there."""
+    return present(dbquery("SELECT id, segments, category, sourcepath FROM content WHERE type = %s",
+                           ("commercial",)), "commercial")
+
+
+def contentadcats(contentid):
+    """The ad categories of what's airing as (wanted, excluded): an episode's
+    are its show's, a movie's its own (see lineartv.adtags)."""
+    rows = dbquery("SELECT type, showid, adcats FROM content WHERE id = %s", (contentid,))
+    if not rows:
+        return set(), set()
+    ctype, showid, cats = rows[0]
+    if ctype == "show" and showid is not None:
+        show = dbquery("SELECT adcats FROM shows WHERE id = %s", (showid,))
+        return adtags(show[0][0]) if show else (set(), set())
+    return adtags(cats)
+
+
+def combinetags(show, block):
+    """The show's wanted categories win over the block's; both sets of
+    exclusions apply (a block's -beer keeps beer out of every show in it)."""
+    return (show[0] or block[0]), (show[1] | block[1])
+
+
+def describetags(tags):
+    want, never = tags
+    text = ", ".join(sorted(want)) if want else "all commercials"
+    return text + (f" except {', '.join(sorted(never))}" if never else "")
+
+
+_NOMATCH = set()
+
+
+def adpool(commercials, tags):
+    """The commercials a show or block plays, and whether they may repeat.
+    commercials: (id, segment, length, categories); tags: (wanted, excluded).
+    Commercials in an excluded category are left out. No wanted categories:
+    every other commercial, no repeats. Wanted ones: only commercials sharing
+    one of them, repeating when the unused ones run out or don't fit; if no
+    commercial has any of them, every (not excluded) commercial instead, with
+    a warning once per build."""
+    want, never = tags if isinstance(tags, tuple) else (set(tags or ()), set())
+    allowed = [c for c in commercials if not catset(c[3]) & never]
+    if never and not allowed:
+        key = "all-excluded:" + ", ".join(sorted(never))
+        if key not in _NOMATCH:
+            _NOMATCH.add(key)
+            print(f"buildday: WARNING: every commercial is in {', '.join(sorted(never))}, which is excluded: no ads there")
+    if not want:
+        return allowed, False
+    matched = [c for c in allowed if catset(c[3]) & want]
+    if not matched:
+        key = ", ".join(sorted(want))
+        if key not in _NOMATCH:
+            _NOMATCH.add(key)
+            print(f"buildday: WARNING: no commercials are in {key}"
+                  + (f" (that aren't in {', '.join(sorted(never))})" if never else "")
+                  + ": playing any commercial there instead")
+        return allowed, False
+    return matched, True
+
+
+class AdPicker:
+    """Hands out commercials from a pool: each unused one first, at random;
+    then, if repeats are allowed, the least-used ones again (never the same
+    one twice in a row when there's a choice)."""
+
+    def __init__(self, pool, repeats):
+        self.pool, self.repeats = pool, repeats
+        self.unused = list(pool)
+        self.used = {}
+
+    def pick(self, room, last=None, strict=True):
+        ok = (lambda c: c[2] < room) if strict else (lambda c: c[2] <= room)
+        fits = [c for c in self.unused if ok(c)]
+        if fits:
+            c = random.choice(fits)
+            self.unused.remove(c)
+            self.used[c[0]] = 1
+            return c, False
+        if not self.repeats:
+            return None, False
+        fits = [c for c in self.pool if ok(c)]
+        fits = [c for c in fits if c[0] != last] or fits
+        if not fits:
+            return None, False
+        least = min(self.used.get(c[0], 0) for c in fits)
+        c = random.choice([c for c in fits if self.used.get(c[0], 0) == least])
+        self.used[c[0]] = self.used.get(c[0], 0) + 1
+        return c, True
+
+
+def getclipinfo(id):
+    result = dbquery("SELECT id, sourcepath, oset, nr, cropw, croph, cropx, cropy FROM content WHERE id = %s", (id,))
+    return result[0]
+
+# ---------------------------------------------------------------------------
+# Commercial breaks
+# ---------------------------------------------------------------------------
+def insertrem(totalsum, bumpid, segtable):
+    remainder = round((totalsum - gettablelen(segtable)), 3)
+    segtable.append(['bumper', bumpid, '0.000-' + str(remainder)])
+
+
+def insertcom(segtable, tags=None, tally=None, slotid=None):
+    """Fill the gap between the show and its time slot with commercials.
+
+    There is one break after each show segment; commercials go into the
+    breaks in turn until nothing more fits. tags: (wanted, excluded) ad
+    categories (see adpool and combinetags): none wanted = any commercial,
+    no repeats; otherwise only those, repeating once they run out. tally, if
+    given, gets 'ads' and 'repeats' counts. No break follows a part marked
+    "join" (an OP or ED running straight into the next part). slotid: the
+    content id whose slot length to fill (default: the first part's).
+    segtable is changed in place and also returned.
+    """
+    showid = slotid if slotid is not None else segtable[0][1]
+    remainsum = round(gettimeslotlen(showid) - gettablelen(segtable), 3)
+    commercials = [(c[0], c[1], getlen(c[1]), c[2] if len(c) > 2 else None) for c in getcoms() if c[1]]
+    picker = AdPicker(*adpool(commercials, tags or (set(), set())))
+    breaks = [[] for _ in segtable]
+    open_ = [brk for seg, brk in zip(segtable, breaks) if not (len(seg) > 3 and seg[3] == "join")]
+
+    added = True
+    while added:
+        added = False
+        for brk in open_:
+            pick, repeat = picker.pick(remainsum, brk[-1][1] if brk else None)
+            if pick is None:
+                break
+            brk.append(['com', pick[0], pick[1]])
+            remainsum = round(remainsum - pick[2], 3)
+            if tally is not None:
+                tally["ads"] = tally.get("ads", 0) + 1
+                tally["repeats"] = tally.get("repeats", 0) + repeat
+            added = True
+
+    newtable = []
+    for seg, brk in zip(segtable, breaks):
+        newtable.append(seg[:3])
+        newtable.extend(brk)
+    segtable[:] = newtable
+    return segtable
+
+# ---------------------------------------------------------------------------
+# Media probing
+# ---------------------------------------------------------------------------
+_SCAN = {}
+
+
+def getscan(sourcepath):
+    """Return 'i' for interlaced, 'p' for progressive. The file's own field-order
+    flag if it has one, else ffmpeg's idet on 300 frames from 20% of the way in
+    (the opening is often black or a still title card, which reads as
+    progressive). Remembered per file for the build."""
+    if sourcepath in _SCAN:
+        return _SCAN[sourcepath]
+    flag = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+                           'stream=field_order', '-of', 'csv=p=0', str(sourcepath)],
+                          capture_output=True, text=True).stdout
+    flag = next((l.strip().strip(",") for l in flag.splitlines() if l.strip().strip(",")), "")   # TS lists it twice
+    if flag in ("tt", "bb", "tb", "bt"):
+        _SCAN[sourcepath] = "i"
+        return "i"
+    at = 0.2 * (gettime(sourcepath) or 0)
+    cmd = ['ffmpeg', '-nostdin', '-ss', f"{at:.1f}", '-i', sourcepath, "-filter:v", "idet", "-frames:v", "300",
+           "-an", '-f', "null", "-"]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    m = re.search(r'Multi frame detection:\s*TFF:\s*(\d+)\s+BFF:\s*(\d+)\s+Progressive:\s*(\d+)',
+                  result.stderr)
+    if not m:
+        print("getscan: no idet result for", sourcepath, "- assuming progressive")
+        return "p"
+    tff, bff, prog = (int(x) for x in m.groups())
+    _SCAN[sourcepath] = "i" if (tff + bff) > prog else "p"
+    return _SCAN[sourcepath]
+
+
+_DECODER = {}
+GPU_MIN_SECS = 20.0      # shorter clips decode in software: starting the GPU decoder costs more than it saves
+
+
+def pickdecoder(inputfile):
+    """Pick a CUVID decoder for the file's video track, or None for software
+    decode. Remembered per file (MediaInfo reads the file, which can be slow)."""
+    if inputfile not in _DECODER:
+        try:
+            _DECODER[inputfile] = _pickdecoder(inputfile)
+        except Exception as ex:                       # unreadable: let ffmpeg decode it (or fail) in software
+            print(f"pickdecoder: can't read {inputfile} ({ex}); software decoding")
+            _DECODER[inputfile] = None
+    return _DECODER[inputfile]
+
+
+def _pickdecoder(inputfile):
+    minfo = MediaInfo.parse(inputfile)
+    video = next((t for t in minfo.tracks if t.track_type == "Video"), None)
+    # NVDEC handles 4:2:0 only (for these codecs on most cards): a 4:4:4 or 4:2:2
+    # file sent to it can hang ffmpeg at full CPU instead of failing
+    if video is None or (video.chroma_subsampling and str(video.chroma_subsampling) != '4:2:0'):
+        return None
+    eightbit = str(video.bit_depth) == '8'
+    if video.codec_id == 'V_MPEG2' and eightbit:
+        return 'mpeg2_cuvid'
+    if video.codec_id == 'V_MPEG4/ISO/AVC' and eightbit:
+        return 'h264_cuvid'
+    if video.codec_id == 'V_MPEGH/ISO/HEVC':
+        return 'hevc_cuvid'
+    if video.codec_id == 'V_VP9':
+        return 'vp9_cuvid'
+    return None
+
+
+def getfps(path):
+    """Frame rate of the first video stream as a float (0.0 if unknown)."""
+    cmd = ['ffprobe', '-v', 'quiet', '-select_streams', 'v:0',
+           '-show_entries', 'stream=r_frame_rate', '-of', 'csv=p=0', str(path)]
+    out = subprocess.run(cmd, capture_output=True, text=True).stdout.strip()
+    num, _, den = out.partition('/')
+    try:
+        return float(num) / float(den or 1)
+    except (ValueError, ZeroDivisionError):
+        return 0.0
+
+# ---------------------------------------------------------------------------
+# Cutting clips and joining day files
+# ---------------------------------------------------------------------------
+# Every segment comes out as 720x480 at 59.94 full (progressive) frames/s: one
+# picture for every field the Pi's composite output sends. The Pi scans each
+# field's lines out of whatever frame is showing at the time, so each field
+# shows its own moment whichever field comes first. (Woven 29.97 frames need the
+# Pi to start each frame on the right field, and it doesn't reliably: the same
+# file shudders or not from one run to the next.)
+#   interlaced sources: deinterlaced to 59.94, one frame per field, as aired
+#   29.97 video: each frame shown for two fields
+#   24 fps film: frames held for 3 fields, then 2 (3:2 pulldown, as aired)
+
+
+def buildfilters(inputfile, cropw, croph, cropx, cropy=0, wide=WIDE_DEFAULT):
+    # crop: the picture area cropw x croph, starting cropx from the left and
+    # cropy from the top (see addcontent.py autocrop). No crop if cropw is 0.
+    # A picture wider than 4:3 is letterboxed, centre cut or squeezed (wide).
+    deint = ['bwdif=mode=1'] if getscan(inputfile) == 'i' else []
+    geom = videogeometry(inputfile)
+    crop = (cropw, croph, cropx, cropy) if cropw and cropw > 0 else None
+    if geom:
+        fit = widefilters(geom, crop, wide, 720, 480)
+    else:
+        fit = ([f"crop={cropw}:{croph}:{cropx}:{cropy}"] if crop else []) + ['scale=w=720:h=480']
+    # setpts: video starts at exactly 0, like the audio, so clips join frame-exact
+    return deint + fit + ['format=yuv420p', 'fps=60000/1001', 'setpts=PTS-STARTPTS']
+
+
+def logofilter(filters, logo, vtrack=0):
+    """filter_complex: the clip's filters, then the logo laid over the finished
+    720x480 frames from logo['at'] for logo['secs'] seconds, fading in and out."""
+    at, secs = logo["at"], logo["secs"]
+    fade = min(0.5, secs / 4)
+    return (f"[0:v:{vtrack}]{','.join(filters)}[base];"
+            f"[1:v]scale={logo['w']}:{logo['h']},format=yuva420p,"
+            f"fade=t=in:st={at:.3f}:d={fade:.3f}:alpha=1,"
+            f"fade=t=out:st={at + secs - fade:.3f}:d={fade:.3f}:alpha=1[lg];"
+            f"[base][lg]overlay=x={logo['x']}:y={logo['y']}:eof_action=pass:"
+            f"enable='between(t,{at:.3f},{at + secs:.3f})',format=yuv420p[v]")
+
+
+_STREAMS = {}
+
+
+def _streams(inputfile, kind):
+    """[(channels or 0, default flag, cover-art flag, language code or None,
+    title, commentary/description flag)] for the file's audio ('a') or video
+    ('v') streams, in order."""
+    key = (inputfile, kind)
+    if key not in _STREAMS:
+        out = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', kind, '-show_entries',
+                              'stream=channels:stream_disposition=default,attached_pic,comment,visual_impaired'
+                              ':stream_tags=language,title',
+                              '-of', 'json', str(inputfile)], capture_output=True, text=True).stdout
+        try:
+            streams = json.loads(out).get("streams", [])
+        except ValueError:
+            streams = []
+        rows = []
+        for st in streams:
+            disp, tags = st.get("disposition", {}), {k.lower(): v for k, v in (st.get("tags") or {}).items()}
+            title = tags.get("title") or ""
+            extra = (int(disp.get("comment", 0)) or int(disp.get("visual_impaired", 0))
+                     or bool(re.search(r"comment|descri", title, re.I)))
+            rows.append((int(st.get("channels") or 0), int(disp.get("default", 0)), int(disp.get("attached_pic", 0)),
+                         langcode(tags.get("language")), title, int(bool(extra))))
+        _STREAMS[key] = rows
+    return _STREAMS[key]
+
+
+_AUDIONOTES = set()
+
+
+def audiopick(inputfile, want=None):
+    """(audio stream number, channel count) of the track to air.
+    want: '#N' = the Nth audio track; a language ('eng') = that language's
+    main track (not commentary or audio description if there's another);
+    else, or if the file has no such track, the one flagged default (the
+    main track), else the first. (None, 0) if the file has no audio."""
+    tracks = _streams(inputfile, "a")
+    if not tracks:
+        return None, 0
+    pick = None
+    if want and want.startswith("#"):
+        n = int(want[1:]) - 1
+        if 0 <= n < len(tracks):
+            pick = n
+        elif (inputfile, want) not in _AUDIONOTES:
+            _AUDIONOTES.add((inputfile, want))
+            print(f"mkpart: note: {os.path.basename(inputfile)} has {len(tracks)} audio track(s), no {want}; "
+                  f"using its main one")
+    elif want:
+        same = [i for i, t in enumerate(tracks) if t[3] and langcode(t[3]) == want]
+        if same:
+            main = [i for i in same if not tracks[i][5]] or same
+            pick = next((i for i in main if tracks[i][1]), main[0])
+        elif (inputfile, want) not in _AUDIONOTES and len(tracks) > 1:
+            _AUDIONOTES.add((inputfile, want))
+            have = ", ".join(t[3] or "untagged" for t in tracks)
+            print(f"mkpart: note: {os.path.basename(inputfile)} has no {want} audio ({have}); using its main track")
+    if pick is None:
+        pick = next((i for i, t in enumerate(tracks) if t[1]), 0)
+    return pick, tracks[pick][0]
+
+
+# ---------------------------------------------------------------------------
+# Loudness: each file is measured once (EBU R128, as it airs: the chosen track,
+# stereo 48 kHz) and gets one steady gain to the channel's target, so shows,
+# commercials and bumpers play at the same loudness without pumping.
+
+LOUD_MAX_BOOST = 12.0      # dB: quiet files are raised at most this much (more just raises hiss)
+LOUD_MAX_CUT = 30.0        # dB
+LOUD_SILENT = -60.0        # LUFS: quieter than this counts as silent (no gain)
+LOUD_CEILING = -1.0        # dBTP: a boosted file's peaks are limited to this
+LOUD_MEASURE_SECS = 3600   # longest a measurement may take
+
+_LOUD = {}
+
+
+def loudfileid(path):
+    """What identifies a file's version for its stored loudness: size and date."""
+    st = os.stat(path)
+    return f"{st.st_size}:{int(st.st_mtime)}"
+
+
+def measureloudness(path, track, channels):
+    """(integrated loudness in LUFS, true peak in dBTP) of one audio track as
+    it airs, or (None, None) if it can't be measured."""
+    upmix = "pan=stereo|c0=c0|c1=c0," if channels == 1 else ""
+    cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-i", path, "-map", f"0:a:{track}", "-vn", "-sn", "-dn",
+           "-af", f"{upmix}aresample=48000,aformat=channel_layouts=stereo,ebur128=peak=true:framelog=verbose",
+           "-f", "null", "-"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=LOUD_MEASURE_SECS)
+    except subprocess.TimeoutExpired:
+        return None, None
+    tail = r.stderr[r.stderr.rfind("Summary:"):] if "Summary:" in r.stderr else ""
+    i = re.search(r"\bI:\s*(-?[\d.]+|-inf)\s*LUFS", tail)
+    pk = re.search(r"Peak:\s*(-?[\d.]+|-inf)\s*dBFS", tail)
+    num = lambda m: None if not m or m.group(1) == "-inf" else float(m.group(1))
+    return num(i), num(pk)
+
+
+def loudnessof(contentid, path, track, channels, redo=False):
+    """(LUFS, peak) for an item's file and track: measured once and stored in
+    content.loudness (again if the file changes, or with redo)."""
+    if contentid is None or track is None:
+        return None, None
+    fid = loudfileid(path)
+    key = (contentid, fid, track)
+    if key in _LOUD and not redo:
+        return _LOUD[key]
+    stored = {}
+    row = dbquery("SELECT loudness FROM content WHERE id = %s", (contentid,))
+    try:
+        stored = json.loads(row[0][0]) if row and row[0][0] else {}
+    except ValueError:
+        stored = {}
+    if stored.get("file") != fid:
+        stored = {"file": fid, "tracks": {}}
+    got = stored.setdefault("tracks", {}).get(str(track))
+    if got is None or redo:
+        began = time.time()
+        got = list(measureloudness(path, track, channels))
+        if got[0] is not None or got[1] is not None:
+            stored["tracks"][str(track)] = got
+            dbexec("UPDATE content SET loudness = %s WHERE id = %s", (json.dumps(stored), contentid))
+        took = time.time() - began
+        if took > 30:
+            print(f"loudness: measuring {os.path.basename(path)} took {took:.0f}s (once per file)")
+    _LOUD[key] = (got[0], got[1])
+    return _LOUD[key]
+
+
+def gainfor(channel, contentid, path, track, channels):
+    """(gain in dB, limit peaks?) for an item on a channel: to the channel's
+    loudness target (default LOUD_TARGET, or 'off'), plus the item's own
+    adjustment (content.gainadj)."""
+    ch = getchannel(channel) if channel is not None else None
+    try:
+        target = loudtarget((ch or {}).get("loudtarget"))
+    except ValueError:
+        target = None
+    adj = 0.0
+    row = dbquery("SELECT gainadj FROM content WHERE id = %s", (contentid,)) if contentid is not None else []
+    if row and row[0][0]:
+        adj = float(row[0][0])
+    gain, peak = 0.0, None
+    if target != "off" and track is not None:
+        lufs, peak = loudnessof(contentid, path, track, channels)
+        if lufs is not None and lufs > LOUD_SILENT:
+            gain = max(-LOUD_MAX_CUT, min(LOUD_MAX_BOOST, (float(target) if target else LOUD_TARGET) - lufs))
+    gain += adj
+    limit = gain > 0 and (peak is None or peak + gain > LOUD_CEILING)
+    return round(gain, 1), limit
+
+
+def gainfilter(gain):
+    """The audio filters for (gain, limit): '' when there's nothing to do."""
+    if not gain or (not gain[0] and not gain[1]):
+        return ""
+    db, limit = gain
+    f = f"volume={db:.1f}dB," if db else ""
+    if limit:
+        f += f"alimiter=limit={10 ** (LOUD_CEILING / 20):.4f}:level=0:attack=5:release=50,"
+    return f
+
+
+_ALANG = {}
+
+
+def audiochoice(channel, contentid):
+    """The audio choice for an item on a channel: the item's own, else its
+    show's, else the channel's preferred language; None for no preference."""
+    key = (channel, contentid)
+    if key not in _ALANG:
+        pref = None
+        row = dbquery("SELECT type, showid, audiolang FROM content WHERE id = %s", (contentid,))
+        if row:
+            ctype, showid, own = row[0]
+            pref = own or None
+            if not pref and ctype == "show" and showid is not None:
+                sh = dbquery("SELECT audiolang FROM shows WHERE id = %s", (showid,))
+                pref = (sh[0][0] if sh else None) or None
+        if not pref and channel is not None:
+            ch = getchannel(channel)
+            pref = (ch or {}).get("audiolang") or None
+        _ALANG[key] = pref
+    return _ALANG[key]
+
+
+def videopick(inputfile):
+    """Video stream number of the picture: the default-flagged one, else the
+    first, never embedded cover art."""
+    vids = _streams(inputfile, "v")
+    real_ = [i for i, t in enumerate(vids) if not t[2]] or list(range(len(vids))) or [0]
+    return next((i for i in real_ if vids[i][1]), real_[0]) if vids else 0
+
+
+# Each clip's video is encoded once, to what airs: mkstream copies it into the
+# day file untouched. Every clip uses the same settings, starts on a key frame
+# and has no B-frames, so the copies join cleanly. "h264_nvenc" (GPU) or
+# "libx264" (CPU: a little smaller for the same quality, much slower).
+VIDEO_ENCODER = "h264_nvenc"
+VIDEO_ENC = {
+    "h264_nvenc": ['-c:v', 'h264_nvenc', '-preset', 'slow', '-profile:v', 'high', '-rc', 'vbr', '-cq', '19',
+                   '-b:v', '0', '-g', '20', '-bf', '0', '-pix_fmt', 'yuv420p'],
+    "libx264": ['-c:v', 'libx264', '-preset', 'medium', '-profile:v', 'high', '-crf', '18',
+                '-g', '20', '-bf', '0', '-pix_fmt', 'yuv420p'],
+}
+
+# Time limit for cutting one clip: MKPART_RATIO x its length, at least MKPART_MIN_SECS.
+MKPART_MIN_SECS = 180
+MKPART_RATIO = 3
+
+
+def mkpart(inputfile, outputfile, starttime, endtime, offset, nr, cropw, croph, cropx, cropy=0, logo=None,
+           wide=WIDE_DEFAULT, audio=None, gain=None):
+    offset = tstofloat(offset or 0)
+    start = max(tstofloat(starttime) + offset, 0.0)
+    end = tstofloat(endtime) + offset
+    # Every clip is an exact whole number of 59.94 frames, with the audio
+    # padded/trimmed to exactly the same length. Otherwise each clip would be
+    # off by part of a frame, and over hundreds of clips a day the schedule
+    # would drift by tens of seconds.
+    frames = max(1, round((end - start) / FRAME))
+    samples = round(frames * FRAME * 48000)
+
+    filters = buildfilters(inputfile, cropw, croph, cropx, cropy, wide)
+    track, channels = audiopick(inputfile, audio)
+    vtrack = videopick(inputfile)
+    # Mono: copy it to both sides at full level. (-ac 2 would make the same
+    # stereo but 3 dB quieter, so mono material would play quieter than
+    # stereo once the Pi mixes back to mono.)
+    upmix = "pan=stereo|c0=c0|c1=c0," if channels == 1 else ""
+    upmix += gainfilter(gain)            # loudness: one steady gain for the whole file
+
+    decoder = pickdecoder(inputfile) if end - start >= GPU_MIN_SECS else None
+    began = time.time()
+    for attempt in ((decoder, None) if decoder else (None,)):
+        ok = _mkpart(inputfile, outputfile, start, end, frames, samples, filters, track, vtrack, upmix, logo, attempt)
+        if ok:
+            took = time.time() - began
+            if took > max(15.0, 2.0 * (end - start)):        # unusually slow: say so, to find out why
+                print(f"mkpart: note: {end - start:.1f}s clip of {os.path.basename(inputfile)} took {took:.0f}s")
+            return True
+        if attempt:
+            print(f"mkpart: WARNING: GPU decoding ({attempt}) failed for {inputfile}; trying again with software decoding")
+    return False
+
+
+def _mkpart(inputfile, outputfile, start, end, frames, samples, filters, track, vtrack, upmix, logo, decoder):
+    cmd = ['ffmpeg', '-hide_banner', '-nostdin', '-y']
+    if decoder:
+        cmd += ['-hwaccel', 'cuda', '-c:v', decoder]
+    cmd += ['-ss', f"{start:.3f}", '-i', inputfile]    # exact seek; output starts at `start`
+    if logo:
+        # the logo image as a second input, repeated as video at the same rate
+        cmd += ['-loop', '1', '-framerate', '60000/1001', '-i', logo["path"],
+                '-filter_complex', logofilter(filters, logo, vtrack), '-map', '[v]']
+    else:
+        cmd += ['-map', f'0:v:{vtrack}', '-vf', ','.join(filters)]
+    if track is not None:
+        cmd += ['-map', f'0:a:{track}']
+    cmd += [
+        '-frames:v', str(frames),
+        '-af', f"{upmix}aresample=48000,apad,atrim=end_sample={samples},asetpts=PTS-STARTPTS",
+        *VIDEO_ENC[VIDEO_ENCODER],
+        '-c:a', 's302m', '-ac', '2', '-strict', '-2',     # PCM: see mkstream
+        '-aspect', ar, '-muxdelay', '0', '-muxpreload', '0',
+        outputfile,
+    ]
+    os.makedirs(os.path.dirname(outputfile), exist_ok=True)
+    print(" ".join(cmd), flush=True)
+    # A clip cuts much faster than real time; if one takes far longer, ffmpeg
+    # is stuck (e.g. in the GPU decoder) and the whole day's build would stall.
+    limit = max(MKPART_MIN_SECS, MKPART_RATIO * (end - start))
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=limit)
+    except subprocess.TimeoutExpired:
+        print(f"mkpart: ffmpeg took over {limit:.0f}s for a {end - start:.1f}s clip of {inputfile}; stopped it")
+        return False
+    if result.returncode != 0:
+        print("mkpart FAILED for", inputfile)
+        print("\n".join(result.stderr.splitlines()[-20:]))
+        return False
+    return True
+
+
+def mkblack(outputfile, length):
+    """A clip of black with silence, `length` seconds (whole frames), in the
+    same format as every other clip (720x480 59.94, PCM stereo 48 kHz)."""
+    frames = max(1, round(length / FRAME))
+    samples = round(frames * FRAME * 48000)
+    cmd = ['ffmpeg', '-hide_banner', '-nostdin', '-y',
+           '-f', 'lavfi', '-i', f'color=c=black:s=720x480:r=60000/1001:d={frames * FRAME + 1:.3f}',
+           '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000',
+           '-map', '0:v', '-map', '1:a',
+           '-vf', 'format=yuv420p,setpts=PTS-STARTPTS', '-frames:v', str(frames),
+           '-af', f"atrim=end_sample={samples},asetpts=PTS-STARTPTS",
+           *VIDEO_ENC[VIDEO_ENCODER],
+           '-c:a', 's302m', '-ac', '2', '-strict', '-2',
+           '-aspect', ar, '-muxdelay', '0', '-muxpreload', '0', outputfile]
+    os.makedirs(os.path.dirname(outputfile), exist_ok=True)
+    print(" ".join(cmd), flush=True)
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                                timeout=MKPART_MIN_SECS)
+    except subprocess.TimeoutExpired:
+        print(f"mkblack: ffmpeg took too long for {length:.2f}s of black; stopped it")
+        return False
+    if result.returncode != 0:
+        print("mkblack FAILED")
+        print("\n".join(result.stderr.splitlines()[-20:]))
+        return False
+    return True
+
+
+_WIDE = {}            # content id -> how its pictures wider than 4:3 are fitted (per build)
+
+
+def mkclips(channel, day, timeslot, segtable, reuse=None, logos=None):
+    """Cut every entry of segtable into chNNN/temp/DAY-TIMESLOT-segment-NNNN.ts.
+
+    timeslot should be zero-padded (e.g. '0600') so the segments sort in
+    time order when mkstream joins them. Returns the files it made.
+
+    reuse (a dict, kept for one day's build) remembers each clip cut so far
+    by (content id, segment). A clip needed again is hard-linked to the first
+    cut instead of being decoded and encoded again: instant, and no extra space.
+
+    logos: {index in segtable: logo dict (see logogeometry, plus 'at')} for
+    the clips that get the channel logo.
+    """
+    logos = logos or {}
+    made = []
+    for clipnum, seg in enumerate(segtable):
+        outputfile = (MEDIA_ROOT + "/ch" + chanstr(channel) + "/temp/" + day + "-"
+                      + str(timeslot) + "-segment-" + str(clipnum).zfill(4) + ".ts")
+        if seg[0] == "black":
+            key = ("black", seg[2].replace(" ", ""))
+            if reuse is not None and key in reuse and os.path.exists(reuse[key]):
+                try:
+                    os.link(reuse[key], outputfile)
+                except OSError:
+                    shutil.copyfile(reuse[key], outputfile)
+                made.append(outputfile)
+            elif mkblack(outputfile, getlen(seg[2].replace(" ", ""))):
+                made.append(outputfile)
+                if reuse is not None:
+                    reuse[key] = outputfile
+            continue
+        logo = logos.get(clipnum)
+        audio = audiochoice(channel, seg[1])
+        gain = None
+        src = getclipinfo(seg[1])
+        if src and src[1] and os.path.isfile(src[1]):
+            track, nch = audiopick(src[1], audio)
+            try:
+                gain = gainfor(channel, seg[1], src[1], track, nch)
+            except Exception as ex:          # never lose a clip over loudness
+                print(f"loudness: WARNING: {seg[0]} #{seg[1]}: {ex}; no gain")
+        key = (seg[1], seg[2].replace(" ", ""),
+               (logo["path"], logo["at"], logo["w"], logo["x"], logo["y"], logo["secs"]) if logo else None, audio, gain)
+        if reuse is not None and key in reuse and os.path.exists(reuse[key]):
+            try:
+                os.link(reuse[key], outputfile)
+            except OSError:
+                shutil.copyfile(reuse[key], outputfile)     # filesystem without hard links
+            reuse["_count"] = reuse.get("_count", 0) + 1
+            made.append(outputfile)
+            continue
+        clipinfo = getclipinfo(seg[1])
+        sourcepath = clipinfo[1]
+        if not sourcepath or not os.path.isfile(sourcepath):
+            print(f"mkclips: ERROR: {seg[0]} #{seg[1]}: file missing ({sourcepath}); left out")
+            continue
+        starttime, endtime = seg[2].replace(" ", "").split("-")
+        oset = clipinfo[2] or 0
+        nr = clipinfo[3] or 0
+        cropw = clipinfo[4] or 0
+        croph = clipinfo[5] or 0
+        cropx = clipinfo[6] or 0
+        cropy = clipinfo[7] or 0
+        if seg[1] not in _WIDE:
+            _WIDE[seg[1]] = widemode(seg[1])
+        if mkpart(sourcepath, outputfile, starttime, endtime, oset, nr, cropw, croph, cropx, cropy, logo,
+                  _WIDE[seg[1]], audio, gain):
+            made.append(outputfile)
+            if reuse is not None:
+                reuse[key] = outputfile
+    return made
+
+
+_CLIPLEN = {}
+
+
+def cliplen(path):
+    """Exact length of a cut clip in seconds, from its video frame count
+    (every clip is 59.94 constant frame rate). Remembered per file, so a
+    hard-linked repeat isn't counted again."""
+    try:
+        st = os.stat(path)
+        ident = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    except OSError:
+        ident = None
+    if ident in _CLIPLEN:
+        return _CLIPLEN[ident]
+    length = _cliplen(path)
+    if ident:
+        _CLIPLEN[ident] = length
+    return length
+
+
+def _cliplen(path):
+    cmd = ['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-count_packets',
+           '-show_entries', 'stream=nb_read_packets', '-of', 'csv=p=0', path]
+    out = subprocess.run(cmd, capture_output=True, text=True).stdout
+    # MPEG-TS lists the stream twice (under its program and on its own)
+    for line in out.splitlines():
+        line = line.strip().rstrip(',')
+        if line.isdigit():
+            return int(line) * FRAME
+    print(f"cliplen: couldn't count frames in {path}, using its duration")
+    return gettime(path) or 0.0
+
+
+def create_ffmpeg_list(directory, output_filename, pattern, durations=False):
+    """Write an ffmpeg concat list of the files matching pattern. Returns the count.
+    With durations=True each file's exact length (from its frame count) is
+    written too, so the join places every clip exactly end to end."""
+    files = sorted(glob.glob(os.path.join(directory, pattern)))
+    with open(output_filename, 'w') as f:
+        for file_path in files:
+            # concat format: single quotes, and a ' inside the path becomes '\''
+            absolute_path = os.path.abspath(file_path).replace("'", "'\\''")
+            f.write(f"file '{absolute_path}'\n")
+            if durations:
+                f.write(f"duration {cliplen(file_path):.6f}\n")
+    return len(files)
+
+
+def mkstream(channel, day, cleanup=False):
+    """Join all of a day's segments (from mkclips) into one .ts file."""
+    chdir = MEDIA_ROOT + "/ch" + chanstr(channel)
+    tempdir = chdir + "/temp"
+    listfile = chdir + "/" + day + ".txt"
+    outfile = chdir + "/" + day + ".ts"
+    count = create_ffmpeg_list(tempdir, listfile, day + "-*-segment-*.ts", durations=True)
+    if count == 0:
+        print("mkstream: no segments found in", tempdir, "for", day)
+        return False
+    # Write to a temporary name and swap it in when complete, so a file that
+    # is airing (or about to) is never half-written.
+    tmpfile = outfile + ".tmp"
+    # The clips' video is already what airs (see VIDEO_ENC), so it's copied.
+    # Their audio is PCM and is encoded to AAC here in one continuous run:
+    # AAC encoded per clip would add ~1024 samples of priming and padding at
+    # every join, hundreds of times a day (drift and clicks). The list gives
+    # each clip's exact length, so the timestamps run on without gaps.
+    cmd = ['ffmpeg', '-hide_banner', '-nostdin', '-y', '-fflags', '+genpts+igndts',
+           '-f', 'concat', '-safe', '0', '-i', listfile,
+           '-map', '0:v:0', '-map', '0:a:0', '-c:v', 'copy',
+           '-c:a', 'aac', '-b:a', '192k', '-avoid_negative_ts', 'make_zero', '-f', 'mpegts', tmpfile]
+    print(" ".join(cmd))
+    result = subprocess.run(cmd)
+    if result.returncode != 0:
+        print("mkstream FAILED for", day)
+        if os.path.exists(tmpfile):
+            os.remove(tmpfile)
+        return False
+    os.replace(tmpfile, outfile)
+    if cleanup:
+        for f in glob.glob(os.path.join(tempdir, day + "-*-segment-*.ts")):
+            os.remove(f)
+    return True
+
+# ---------------------------------------------------------------------------
+# Building day files from the schedule
+# ---------------------------------------------------------------------------
+def getfillers(ctype):
+    """(id, segment, length, categories) for every content row of a filler
+    type: 'commercial', 'bumper' or 'testcard'."""
+    rows = present(dbquery("SELECT id, segments, category, sourcepath FROM content WHERE type = %s", (ctype,)), ctype)
+    return [(r[0], r[1].strip(), getlen(r[1]), r[2]) for r in rows if r[1] and r[1].strip()]
+
+
+def planfill(length, tags=None):
+    """Whole commercials, then whole bumpers, that fit in `length` seconds.
+    Commercials follow the block's ad categories (tags, see adpool: none =
+    any, no repeats within one gap). Returns a segtable; the rest of the gap
+    is left for a bumper or the test card cut to fit (planrest)."""
+    table = []
+    remain = length
+    picker = AdPicker(*adpool(getfillers("commercial"), tags or (set(), set())))
+    last = None
+    while True:
+        pick, _ = picker.pick(remain, last, strict=False)
+        if pick is None:
+            break
+        table.append(["commercial", pick[0], pick[1]])
+        remain -= pick[2]
+        last = pick[0]
+    bumpers = getfillers("bumper")
+    while True:
+        fits = [f for f in bumpers if f[2] <= remain]
+        if not fits:
+            break
+        pick = random.choice(fits)
+        bumpers.remove(pick)
+        table.append(["bumper", pick[0], pick[1]])
+        remain -= pick[2]
+    return table
+
+
+def blockat(blocks, dayname, seasonname, t):
+    """The plan block airing t seconds into the day (None if unplanned). A
+    block for this season wins over an all-year one."""
+    hits = [b for b in blocks if dayname in b["days"] and b["start"] <= t < b["end"]
+            and (b["season"] is None or b["season"] == seasonname)]
+    hits.sort(key=lambda b: b["season"] is None)
+    return hits[0] if hits else None
+
+
+def blockadcats(blocks, dayname, seasonname, t):
+    """The block's ad categories as (wanted, excluded)."""
+    b = blockat(blocks, dayname, seasonname, t)
+    return adtags(b.get("adcats")) if b else (set(), set())
+
+
+BLACK_MAX = 2.0      # seconds: a shorter rest gets black (and silence) instead of the test card
+
+
+def planblack(length):
+    """A rest of `length` seconds as black with silence (made by mkclips)."""
+    return [["black", None, f"0.000-{length:.3f}"]]
+
+
+def planrest(length):
+    """The last few seconds of a gap, cut to the exact length: a bumper cut to
+    size (as the original insertrem did) when one is long enough; otherwise,
+    for under BLACK_MAX seconds, black, and for longer the test card (long
+    gaps, e.g. overnight dead air). With no test card, bumpers repeat whole
+    and the last one is cut."""
+    bumpers = [b for b in getfillers("bumper") if b[2] > 0]
+    cards = [c for c in getfillers("testcard") if c[2] > 0]
+    longer = [b for b in bumpers if b[2] >= length]
+    if longer:
+        bid, seg, blen = random.choice(longer)[:3]
+        start = tstofloat(seg.split(";")[0].split("-")[0])
+        return [["bumper", bid, f"{start:.3f}-{start + length:.3f}"]]
+    if length < BLACK_MAX:
+        return planblack(length)
+    if not bumpers and not cards:
+        return []
+    if cards:
+        return plantestcard(length)
+    table = []
+    rnd = sorted(bumpers, key=lambda b: -b[2])
+    k = 0
+    while length > FRAME / 2:
+        bid, seg, blen = rnd[k % len(rnd)][:3]
+        start = tstofloat(seg.split(";")[0].split("-")[0])
+        piece = min(blen, length)
+        table.append(["bumper", bid, f"{start:.3f}-{start + piece:.3f}"])
+        length -= piece
+        k += 1
+    return table
+
+
+TESTCARD_CHUNK = 120.0   # seconds: the test card is cut once to this, then repeated by linking
+
+
+def plantestcard(length):
+    """Test card pieces adding up to `length` seconds: one chunk of the test
+    card (at most TESTCARD_CHUNK seconds) repeated as often as needed, then
+    cut to size for the last piece. Repeats of the same chunk are hard links
+    (see mkclips), so only the chunk and the last piece are encoded, however
+    long the gap or the test card file is."""
+    cards = getfillers("testcard")
+    if not cards:
+        return []
+    cardid, seg, cardlen = cards[0][:3]
+    start = tstofloat(seg.split("-")[0])
+    chunk = min(cardlen, TESTCARD_CHUNK)
+    table = []
+    while length > FRAME / 2 and chunk > 0:
+        piece = min(chunk, length)
+        table.append(["testcard", cardid, f"{start:.3f}-{start + piece:.3f}"])
+        length -= piece
+    return table
+
+
+def picklogo(segtable, secs, rnd):
+    """Where the logo appears in one airing: {segtable index: seconds into that
+    clip}, or {} if no part of the show is long enough. Only show/movie
+    segments are candidates (never commercials, bumpers or the test card),
+    and not right at the start or end of a segment."""
+    spans = []
+    for k, seg in enumerate(segtable):
+        if seg[0] != "show":
+            continue
+        try:
+            length = getlen(seg[2].replace(" ", ""))
+        except (ValueError, IndexError):
+            continue
+        edge = min(60.0, length * 0.1)           # stay clear of the edges of each segment
+        room = length - 2 * edge - secs
+        if room > 0:
+            spans.append((k, edge, room))
+    if not spans:
+        return {}
+    total = sum(room for _, _, room in spans)
+    x = rnd.uniform(0, total)
+    for k, edge, room in spans:
+        if x <= room:
+            # whole frames, so the logo starts on a frame boundary
+            return {k: round((edge + x) / FRAME) * FRAME}
+        x -= room
+    k, edge, room = spans[-1]
+    return {k: round((edge + room) / FRAME) * FRAME}
+
+
+def getdayschedule(channel, date):
+    """What airs on a date, in time order: (start seconds, type, contentid,
+    title, plan block category)."""
+    items = []
+    for r in dayschedule(channel, date):
+        title = r["showtitle"] if not r["episodetitle"] else f"{r['showtitle']} - {r['episodetitle']}"
+        items.append((r["start"], r["type"], r["contentid"], title, r.get("category")))
+    return items
+
+
+def buildday(channel, date):
+    """Build the day file for `date` (a datetime.date) from the schedule.
+
+    Week = ISO week of the date (the schedule repeats yearly), day = its weekday.
+    Each scheduled item is cut with commercials in its breaks. Every gap up to
+    the next item's start time (and to midnight at the end) is filled with
+    commercials, then bumpers, then a bumper (or the test card) cut to the exact remainder.
+    Gaps are measured from what was actually cut, so the day stays on time
+    to within a frame. Writes chNNN/<day>.ts. Returns True on success.
+    """
+    _ALANG.clear()                       # audio choices are read fresh for each build
+    _LOUD.clear()
+    _STREAMS.clear()
+    week = date.isocalendar()[1]
+    day = DAYNAMES[date.weekday()]
+    chdir = MEDIA_ROOT + "/ch" + chanstr(channel)
+    tempdir = chdir + "/temp"
+    os.makedirs(tempdir, exist_ok=True)
+    for f in glob.glob(os.path.join(tempdir, day + "-*-segment-*.ts")):
+        os.remove(f)                                   # leftovers from an earlier build
+
+    items = getdayschedule(channel, date)
+    print(f"buildday: channel {channel}, {date} (week {week}, {day}): {len(items)} scheduled items")
+    chan = getchannel(channel)
+    logo = logogeometry(chan) if chan else None
+    if logo:
+        print(f"buildday: logo {os.path.basename(logo['path'])} for {logo['secs']:g}s once per programme")
+
+    # the plan, for the blocks' ad categories
+    try:
+        import schedule
+        blocks = schedule.planrows(channel)
+        try:
+            seasonname = (schedule.seasonof(channel, week) or (None, None))[1]
+        except SystemExit:
+            seasonname = None
+    except Exception:
+        blocks, seasonname = [], None
+
+    pos = 0.0                                          # actual length cut so far
+    reuse = {}                                         # clips already cut in this build
+    END = (DAYSECONDS, None, None, "end of day", None)
+    for i, (start, stype, contentid, title, slotcat) in enumerate(items + [END]):
+        if start > DAYSECONDS:
+            print(f"buildday: skipping {title}: starts after midnight")
+            continue
+        gap = start - pos
+        if gap < -FRAME:
+            print(f"buildday: WARNING: running {-gap:.1f}s late before {title}")
+        if gap > FRAME / 2:
+            made = mkclips(channel, day, f"{i:03d}a",
+                           planfill(gap, blockadcats(blocks, day, seasonname, pos)), reuse)
+            pos += sum(cliplen(f) for f in made)
+            # A bumper (or the test card) cut to the rest. Cuts land on whole
+            # frames, so measure and top up (a few frames at most) until within
+            # half a frame.
+            for attempt in range(3):
+                rest = start - pos
+                if rest < FRAME / 2:
+                    break
+                made = mkclips(channel, day, f"{i:03d}b{attempt}", planrest(rest), reuse)
+                if not made:
+                    break
+                pos += sum(cliplen(f) for f in made)
+            if start - pos > 1:
+                print(f"buildday: WARNING: {start - pos:.1f}s unfilled before {title} (no bumpers or test card in the library?)")
+        if stype is None:
+            break
+        if contentid is None:
+            print(f"buildday: WARNING: {title} has no contentid, skipped")
+            continue
+        segtable = loadshow(contentid)
+        if not segtable:
+            print(f"buildday: WARNING: {title} (content {contentid}) has no segments, skipped")
+            continue
+        src = getclipinfo(contentid)
+        if not src or not src[1] or not os.path.isfile(src[1]):
+            print(f"buildday: ERROR: {title} (content {contentid}): its file is missing "
+                  f"({src[1] if src else '?'}); skipped, its slot gets filler")
+            continue
+        tally = {}
+        if stype == "infomercial":
+            # one piece: no breaks between its parts, only at the end of its slot
+            segtable[:-1] = [s[:3] + ["join"] for s in segtable[:-1]]
+        tags = combinetags(contentadcats(contentid), blockadcats(blocks, day, seasonname, start))
+        try:
+            themed = addthemes(segtable, contentid, gettimeslotlen(contentid), title)
+        except Exception as e:
+            themed = ""
+            print(f"buildday: ERROR: OP/ED for {title}: {e}")
+        try:
+            insertcom(segtable, tags, tally, slotid=contentid)
+        except (TypeError, IndexError) as e:
+            print(f"buildday: no commercial breaks for {title}: {e}")
+        logos = {}
+        if logo:
+            # same spot every time this day is rebuilt
+            spot = picklogo(segtable, logo["secs"], random.Random(f"{channel}/{date}/{start}"))
+            logos = {k: dict(logo, at=at) for k, at in spot.items()}
+        made = mkclips(channel, day, f"{i:03d}c", segtable, reuse, logos)
+        pos += sum(cliplen(f) for f in made)
+        ads = (f"; {tally['ads']} ads from {describetags(tags)}"
+               + (f" ({tally['repeats']} repeats)" if tally.get("repeats") else "")) if tally else ""
+        print(f"buildday: {start // 3600:02d}:{(start % 3600) // 60:02d} {title}{themed}"
+              + (f" (logo in part {list(logos)[0] + 1} at {list(logos.values())[0]['at']:.0f}s)" if logos else "")
+              + ads)
+
+    print(f"buildday: cut {pos:.3f}s (target {DAYSECONDS}s); reused {reuse.get('_count', 0)} "
+          f"repeated clips instead of cutting them again; joining")
+    return mkstream(channel, day, cleanup=True)
+
+
+def nightly(channels=None, today=None):
+    """Run once a day, shortly after midnight, for each channel:
+    regenerate the next season's schedule if it starts within a week (see
+    schedule.py), build today's file first if it's missing (e.g. a new
+    channel), build tomorrow's file, and delete yesterday's."""
+    import schedule
+    today = today or datetime.now().date()
+    if not channels:
+        channels = enabledchannels()
+    failed = []
+    for channel in channels:
+        # one channel's failure mustn't stop the others getting tomorrow's file
+        try:
+            schedule.regenerate_if_due(channel, today)
+            chdir = MEDIA_ROOT + "/ch" + chanstr(channel)
+            if not os.path.exists(f"{chdir}/{DAYNAMES[today.weekday()]}.ts"):
+                buildday(channel, today)
+            buildday(channel, today + timedelta(days=1))
+            old = f"{chdir}/{DAYNAMES[(today - timedelta(days=1)).weekday()]}.ts"
+            if os.path.exists(old):
+                os.remove(old)
+                print(f"nightly: deleted {old}")
+            print(f"nightly: channel {channel} done", flush=True)
+        except (Exception, SystemExit) as ex:
+            import traceback
+            traceback.print_exc()
+            print(f"nightly: channel {channel} FAILED: {ex}", flush=True)
+            failed.append(channel)
+    if failed:
+        print(f"nightly: failed for channel{'s' if len(failed) > 1 else ''} {', '.join(map(str, failed))}", flush=True)
+    return failed
+
+# ---------------------------------------------------------------------------
+# Serving channels
+# ---------------------------------------------------------------------------
+# servechannel ports: channel N is served at http://<server>:HTTP_BASE_PORT+N/
+# (channel 1 -> 8001). Internally ffmpeg feeds the relay on loopback UDP
+# RELAY_BASE_PORT+N.
+HTTP_BASE_PORT = 8000
+RELAY_BASE_PORT = 15000
+
+# How much a slow client may fall behind before it is dropped
+# (in UDP datagrams of 1316 bytes; 3000 is ~4 MB, several seconds of video).
+CLIENT_QUEUE = 3000
+
+
+class _Relay:
+    """Receives the channel's MPEG-TS on loopback UDP and copies it to every
+    connected HTTP client. It outlives each ffmpeg run, so clients stay
+    connected through midnight changeovers and restarts."""
+
+    def __init__(self, udpport):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+        self.sock.bind(("127.0.0.1", udpport))
+        self.sock.settimeout(1.0)          # so run() notices close() within a second
+        self.clients = set()
+        self.lock = threading.Lock()
+        self.closed = threading.Event()
+
+    def add(self):
+        q = queue.Queue(maxsize=CLIENT_QUEUE)
+        q.dead = False
+        with self.lock:
+            self.clients.add(q)
+        return q
+
+    def remove(self, q):
+        with self.lock:
+            self.clients.discard(q)
+
+    def count(self):
+        with self.lock:
+            return len(self.clients)
+
+    def close(self):
+        """Stop relaying and disconnect every client. run() releases the UDP
+        port within a second (closing a socket another thread is blocked
+        reading from wouldn't free it on Linux)."""
+        self.closed.set()
+        with self.lock:
+            for q in self.clients:
+                q.dead = True
+            self.clients.clear()
+
+    def run(self):
+        try:
+            while not self.closed.is_set():
+                try:
+                    data = self.sock.recv(65536)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    return
+                self._send(data)
+        finally:
+            self.sock.close()
+
+    def _send(self, data):
+        with self.lock:
+            clients = list(self.clients)
+        for q in clients:
+            try:
+                q.put_nowait(data)
+            except queue.Full:
+                q.dead = True            # too far behind: its handler closes it
+                self.remove(q)
+
+
+GUIDE_PATHS = ("/epg.xml", "/guide.xml", "/xmltv.xml")
+GUIDE_DAYS = 3
+
+
+def channelguide(channel, days=GUIDE_DAYS):
+    """This channel's XMLTV guide (bytes), today and the next days; the same
+    as guide.py's and the tuner's, channel id 'N.lineartv'."""
+    import guide
+    import xml.etree.ElementTree as ET
+    chan = getchannel(channel)
+    doc = guide.buildxmltv(days=days, channels=[chan])
+    ET.indent(doc)
+    out = io.BytesIO()
+    out.write(b'<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE tv SYSTEM "xmltv.dtd">\n')
+    doc.write(out, encoding="utf-8")
+    return out.getvalue()
+
+
+def _makehandler(relay, channel):
+    class Handler(BaseHTTPRequestHandler):
+        def _guide(self, body=True):
+            try:
+                data = channelguide(channel)
+            except (Exception, SystemExit) as ex:
+                print(f"servechannel {channel}: guide failed: {ex}", flush=True)
+                self.send_error(500, "guide not available")
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/xml; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            if body:
+                self.wfile.write(data)
+
+        def do_HEAD(self):
+            if self.path.split("?")[0].lower() in GUIDE_PATHS:
+                return self._guide(body=False)
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp2t")
+            self.end_headers()
+
+        def do_GET(self):
+            if self.path.split("?")[0].lower() in GUIDE_PATHS:
+                return self._guide()
+            q = relay.add()
+            who = self.client_address[0]
+            print(f"servechannel {channel}: {who} connected ({relay.count()} watching)", flush=True)
+            try:
+                # a client that stops reading gets dropped: keep the kernel's
+                # buffer per client small, and give up on a write after 15s
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 256 * 1024)
+                self.connection.settimeout(15)
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp2t")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                while not q.dead:
+                    try:
+                        data = q.get(timeout=1)
+                    except queue.Empty:
+                        continue                 # brief silence, e.g. between ffmpeg runs
+                    self.wfile.write(data)
+            except OSError:
+                pass                             # client went away
+            finally:
+                relay.remove(q)
+                why = ("disconnected (channel stopped)" if relay.closed.is_set() else
+                       "too slow, dropped" if q.dead else "disconnected")
+                print(f"servechannel {channel}: {who} {why} ({relay.count()} watching)", flush=True)
+
+        def log_message(self, *args):
+            pass                                 # connects/disconnects are logged above
+
+    return Handler
+
+
+def servechannel(channel, port=None, stop=None):
+    """Run a channel as a live stream that clients pull over HTTP.
+
+    Channel N is at http://<server>:8000+N/ (any path), and its XMLTV guide
+    at http://<server>:8000+N/epg.xml (or guide.xml, xmltv.xml). Any number of Pis or
+    other players (mpv, VLC) can tune in at any time; they get the channel as
+    it is airing right now. Runs streamchannel underneath, so the stream
+    follows the clock, changes day files at midnight and restarts ffmpeg if
+    it fails, without disconnecting anyone.
+
+    Normally run for every enabled channel by servechannels (python3
+    playout.py serve). By hand: python3 playout.py serve CHANNEL [PORT].
+    Stops when `stop` (a threading.Event) is set, or with Ctrl+C.
+    """
+    channel = int(channel)
+    port = int(port) if port else HTTP_BASE_PORT + channel
+    relayport = RELAY_BASE_PORT + channel
+
+    relay = _Relay(relayport)
+    relaythread = threading.Thread(target=relay.run, daemon=True)
+    relaythread.start()
+    httpd = ThreadingHTTPServer(("", port), _makehandler(relay, channel))
+    httpd.daemon_threads = True
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    print(f"servechannel {channel}: serving on http://<this server>:{port}/", flush=True)
+    try:
+        streamchannel(channel, f"udp://127.0.0.1:{relayport}", stop)
+    finally:
+        relay.close()                     # disconnects every client
+        httpd.shutdown()
+        httpd.server_close()
+        relaythread.join(timeout=5)       # port released before anyone restarts the channel
+        print(f"servechannel {channel}: stopped", flush=True)
+
+
+def servechannels(poll=60):
+    """Run every enabled channel (channels table), each on its own port.
+    Every `poll` seconds it rereads the table: newly enabled channels start,
+    disabled or removed ones stop, and any channel whose thread died (e.g.
+    its port was busy) is started again. This is what linear-playout.service
+    runs. Stop with Ctrl+C (or SIGTERM)."""
+    import signal
+
+    def _term(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, _term)
+
+    running = {}                                 # channel -> (thread, stop event)
+
+    def start(ch):
+        stop = threading.Event()
+
+        def run():
+            try:
+                servechannel(ch, None, stop)
+            except Exception as e:               # e.g. port already in use
+                print(f"playout: channel {ch} failed: {e}; retrying at the next check", flush=True)
+        t = threading.Thread(target=run, name=f"channel-{ch}", daemon=True)
+        running[ch] = (t, stop)
+        t.start()
+
+    def halt(ch):
+        t, stop = running.pop(ch)
+        stop.set()
+        t.join(timeout=15)
+
+    print(f"playout: serving every enabled channel, rechecking every {poll}s", flush=True)
+    try:
+        while True:
+            for ch, (t, _) in list(running.items()):
+                if not t.is_alive():
+                    running.pop(ch)
+            try:
+                wanted = set(enabledchannels())
+            except Exception as e:
+                print(f"playout: can't read the channels table ({e}); keeping the current ones", flush=True)
+                wanted = set(running)
+            for ch in sorted(set(running) - wanted):
+                print(f"playout: channel {ch} disabled or removed, stopping", flush=True)
+                halt(ch)
+            for ch in sorted(wanted - set(running)):
+                print(f"playout: starting channel {ch}", flush=True)
+                start(ch)
+            time.sleep(poll)
+    except KeyboardInterrupt:
+        print("playout: stopping all channels", flush=True)
+        for ch in list(running):
+            halt(ch)
+
+
+def streamchannel(channel, dest=None, stop=None):
+    """Play a channel's day files live, in step with the system clock.
+
+    On start it picks today's file (by day of week) and seeks to the current
+    time of day, so tuning in at 14:37 Wednesday starts wed.ts 14:37 in
+    (first packet goes out ~0.1s after start, even on a 24h file). Each day
+    is cut exactly at midnight and the next day's file starts at 0.
+
+    If ffmpeg exits early (crash) or hangs (no progress for 10s), it is
+    restarted at the right spot for the current time.
+
+    Normally run through servechannel, which points dest at its HTTP relay.
+    On its own it pushes UDP to dest (default multicast udp://239.255.0.N:5000).
+
+    From the command line:  python3 playout.py stream CHANNEL [DEST]
+    Stops when `stop` (a threading.Event) is set, or with Ctrl+C.
+    """
+    stop = stop or threading.Event()
+    tag = f"streamchannel {channel}"
+    chdir = MEDIA_ROOT + "/ch" + chanstr(channel)
+    if dest is None:
+        dest = f"udp://239.255.0.{int(channel)}:5000"
+    sep = "&" if "?" in dest else "?"
+    dest += sep + "pkt_size=1316"            # 7 TS packets per UDP datagram
+    if "239." in dest and "ttl=" not in dest:
+        dest += "&ttl=1"                     # keep multicast on the local network
+
+    # Stream timeline: every ffmpeg run continues the timestamps from where
+    # real time has got to since streamchannel started. Without this each
+    # restart (midnight, crash) would jump the timestamps back to ~0 and the
+    # Pi would see a broken stream instead of a simple cut.
+    epoch = time.monotonic()
+    # A run that is killed or crashes has already sent up to ~0.4s ahead of
+    # real time, so after an abnormal end the next run's timeline starts a
+    # little later to avoid overlapping (going backwards) on the clients.
+    tsmargin = 0.0
+
+    while not stop.is_set():
+        now = datetime.now()
+        daystart = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        midnight = daystart + timedelta(days=1)
+        dayfile = f"{chdir}/{DAYNAMES[now.weekday()]}.ts"
+
+        duration = gettime(dayfile) if os.path.exists(dayfile) else None
+        if duration is None:
+            print(f"{tag}: {dayfile} missing or unreadable, retrying in 30s", flush=True)
+            stop.wait(30)
+            continue
+
+        # Take the clock again right before launching, so the ~0.2s ffprobe
+        # above isn't counted. The seek itself takes ~50ms on a 24h file.
+        now = datetime.now()
+        offset = (now - daystart).total_seconds()
+        untilmidnight = (midnight - now).total_seconds()
+        if offset >= duration - 1 or untilmidnight < 0.5:
+            # file is shorter than 24h, or it's the last instant of the day
+            print(f"{tag}: nothing left in {dayfile}, waiting {untilmidnight:.1f}s for midnight", flush=True)
+            stop.wait(max(untilmidnight, 0) + 0.05)
+            continue
+
+        cmd = ['ffmpeg', '-hide_banner', '-loglevel', 'warning', '-nostats',
+               '-progress', 'pipe:1', '-stats_period', '1',
+               '-re'] + _noburst() + [
+               '-ss', f"{offset:.3f}", '-i', dayfile,
+               '-map', '0', '-c', 'copy',
+               # insurance: repeat the decoder setup (SPS/PPS) at every keyframe
+               # so a player tuning in mid-stream can start at the next one
+               '-bsf:v', 'dump_extra=freq=keyframe',
+               '-t', f"{untilmidnight:.3f}",   # stop exactly at midnight even if the file runs long
+               '-output_ts_offset', f"{time.monotonic() - epoch + tsmargin:.3f}",
+               '-f', 'mpegts', dest]
+        print(f"{tag}: {dayfile} from {now:%H:%M:%S.%f}"[:-3] + f" -> {dest}", flush=True)
+        started = time.monotonic()
+        playing = _fileid(dayfile)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True)
+        state = {"out": None, "seen": None}
+        threading.Thread(target=_readprogress, args=(proc, state), daemon=True).start()
+
+        def replaced():
+            # today's file rebuilt (playout.py build writes a new file and
+            # renames it over the old one): switch to it at the current time
+            new = _fileid(dayfile)
+            return new is not None and new != playing
+
+        try:
+            stalled = _watchstall(proc, state, started, stop, replaced)
+        except KeyboardInterrupt:
+            stalled = "stop"
+            stop.set()
+        if stalled == "stop":
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            return
+        if stalled:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            tsmargin += 0.5
+            continue
+        if proc.returncode != 0:
+            tsmargin += 0.5
+        if proc.returncode != 0 and time.monotonic() - started < 5:
+            # failed straight away: don't spin
+            print(f"{tag}: ffmpeg failed, retrying in 10s", flush=True)
+            stop.wait(10)
+
+
+_NOBURST = None
+
+
+def _noburst():
+    """ffmpeg 6.1+ sends the first 0.5s in a burst under -re, which puts each
+    run slightly ahead of real time; after a restart the new run's
+    timestamps would then overlap the old one's. Turn it off where supported."""
+    global _NOBURST
+    if _NOBURST is None:
+        out = subprocess.run(['ffmpeg', '-hide_banner', '-h', 'full'],
+                             capture_output=True, text=True).stdout
+        _NOBURST = ['-readrate_initial_burst', '0'] if 'readrate_initial_burst' in out else []
+    return _NOBURST
+
+
+def _readprogress(proc, state):
+    """Collect ffmpeg's -progress output; note when the stream last moved."""
+    for line in proc.stdout:
+        key, _, value = line.strip().partition("=")
+        if key == "out_time_us" and value.lstrip("-").isdigit():
+            out = int(value) / 1e6
+            if out != state["out"]:
+                state["out"] = out
+                state["seen"] = time.monotonic()
+
+
+def _fileid(path):
+    try:
+        st = os.stat(path)
+        return st.st_ino, st.st_mtime_ns
+    except OSError:
+        return None
+
+
+def _watchstall(proc, state, started, stop, replaced=None):
+    """Wait for ffmpeg to finish. Returns True if it hung (no output for
+    15s at start, or no progress for 10s) or the day file was replaced, and
+    it should be restarted; "stop" if the channel is being stopped."""
+    ticks = 0
+    while proc.poll() is None:
+        if stop.wait(1):
+            return "stop"
+        ticks += 1
+        if replaced and ticks % 5 == 0 and replaced():
+            print("streamchannel: today's file was rebuilt, switching to it", flush=True)
+            return True
+        if state["seen"] is None:
+            if time.monotonic() - started > 15:
+                print("streamchannel: no output after 15s, restarting", flush=True)
+                return True
+            continue
+        if time.monotonic() - state["seen"] > 10:
+            print("streamchannel: stream stalled, restarting")
+            return True
+    return False
+
+# ---------------------------------------------------------------------------
+# Command line
+# ---------------------------------------------------------------------------
+def main(argv):
+    usage = ("usage: playout.py serve                       serve every enabled channel (the service)\n"
+             "       playout.py serve CHANNEL [PORT]        serve one channel\n"
+             "       playout.py stream CHANNEL [DEST]       push one channel as UDP to DEST\n"
+             "       playout.py build CHANNEL YYYY-MM-DD    build the day file for that date\n"
+             "       playout.py nightly [CHANNEL...]        build tomorrow, delete yesterday\n"
+             "                                              (every enabled channel if none given)")
+    cmd = argv[0] if argv else ""
+    args = argv[1:]
+    if cmd == "serve" and not args:
+        servechannels()
+        return 0
+    if cmd in ("serve", "stream") and args and args[0].isdigit():
+        extra = args[1] if len(args) > 1 else None
+        if cmd == "serve":
+            servechannel(int(args[0]), extra)
+        else:
+            streamchannel(int(args[0]), extra)
+        return 0
+    if cmd == "build" and len(args) == 2 and args[0].isdigit():
+        try:
+            date = datetime.strptime(args[1], "%Y-%m-%d").date()
+        except ValueError:
+            print(usage)
+            return 2
+        return 0 if buildday(int(args[0]), date) else 1
+    if cmd == "nightly" and all(a.isdigit() for a in args):
+        return 1 if nightly([int(a) for a in args] or None) else 0
+    print(usage)
+    return 2
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(main(sys.argv[1:]))

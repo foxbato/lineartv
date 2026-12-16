@@ -1,0 +1,34 @@
+# SERVER side: every channel as an HDHomeRun tuner, for Plex / Jellyfin / Emby.
+# Streams are progressive (59.94p, 640x480), encoded on the GPU only while
+# someone is watching; it reads the playout service's streams on this machine.
+#
+#   sudo cp linear-tuner.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now linear-tuner
+#
+# Plex:      Settings > Live TV & DVR > Set up Plex DVR > "Don't see your HDHomeRun
+#            device? Enter its network address manually" > SERVER:5004
+#            Guide: "Have an XMLTV guide on your server? Click here" >
+#            http://SERVER:5004/guide.xml
+# Jellyfin:  Dashboard > Live TV > Tuner devices > + > HDHomeRun > http://SERVER:5004
+#            TV guide data providers > + > XMLTV > http://SERVER:5004/guide.xml
+#
+# Logs: journalctl -u linear-tuner
+# --tuners: channels watched/recorded at once (each is one GPU encode).
+# --encoder libx264 encodes on the CPU instead.
+
+[Unit]
+Description=Linear TV HDHomeRun tuner (Plex/Jellyfin)
+Wants=network-online.target
+After=network-online.target linear-playout.service
+
+[Service]
+User=lineartv
+EnvironmentFile=/etc/lineartv.env
+WorkingDirectory=/opt/lineartv
+ExecStart=/usr/bin/python3 -u /opt/lineartv/tuner.py --port 5004 --tuners 3
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

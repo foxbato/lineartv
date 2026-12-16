@@ -1,0 +1,12 @@
+[Unit]
+Description=Linear TV guide listings to EPG Jr., hourly and after the nightly build
+
+[Timer]
+# every hour at :20 - keeps the emulator's clock and listings current, and
+# refills it if the emulator was restarted. 00:20 lands after the 00:10 build.
+OnCalendar=*-*-* *:20:00
+OnBootSec=2min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

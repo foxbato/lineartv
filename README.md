@@ -1,0 +1,71 @@
+# lineartv
+
+Run your own retro cable TV channels from a video library: shows, movies, commercials, bumpers and a test card, played out around the clock on a schedule, like real broadcast TV. Raspberry Pis plug into old TVs over composite video and tune in.
+
+## What it does
+
+- **Scheduling.** Channels follow a weekly plan of blocks ("weekdays 06:00–09:00 kids", "Saturday 20:00 prime"). The scheduler fills the blocks with shows, gives each show the next episode, keeps multi-part stories in order, and spreads repeats out. Seasons change the plan through the year.
+- **Breaks and commercials.** Breaks are found automatically from the black frames in each episode (autogen), with adjustable sensitivity. Commercials are picked by ad category: cartoons get toy ads, and a block can exclude categories ("no beer during kids' shows"). A compilation of old commercials can be split into single ads.
+- **Picture.** Borders and frame graphics around the picture are cropped automatically. Full-frame 16:9 parts, such as an uploader's intro, can be cut. Pictures wider than 4:3 are letterboxed, centre-cut or squeezed. A channel logo ("bug") can be shown.
+- **Sound.** Every file is brought to the same loudness (EBU R128, −24 LUFS by default), and the audio language can be chosen per channel, show or episode.
+- **Playout.** Each day is built ahead of time into one file per channel (720×480, 59.94p, H.264), then streamed live over HTTP: channel N is at `http://SERVER:8000+N/`, with its XMLTV guide at `/epg.xml` on the same port.
+- **Guides and tuners.** XMLTV for Plex, Jellyfin and the like; HDHomeRun tuner emulation; and an EPG Jr. / Prevue-style guide channel feed.
+- **Metadata.** Episode descriptions and titles from TVmaze or TMDB.
+- **Web interface** on port 7070 for all of the above, plus command-line tools for everything.
+
+## The pieces
+
+| File | What it is |
+|---|---|
+| `lineartv.py` | Shared code: database (SQLite or MariaDB), settings, helpers |
+| `addcontent.py` | Adding to the library: shows, episodes, movies, commercials, bumpers, test card, infomercials; autocrop, break finding, loudness |
+| `schedule.py` | The plan, seasons and schedule generation |
+| `channels.py` | Channels: name, call sign, logo, audio language, loudness |
+| `playout.py` | Builds each day's file and streams the channels |
+| `guide.py` | XMLTV guide and the EPG Jr. feed |
+| `tuner.py` | HDHomeRun tuner emulation (Plex, Jellyfin, Channels) |
+| `metadata.py` | Descriptions and titles from TVmaze / TMDB |
+| `adsplit.py` | Splits commercial compilations into single ads |
+| `web.py` | The web interface |
+| `widecheck.py` | Diagnostic: shows how full-frame 16:9 parts are detected |
+| `migrate-sqlite.py` | Copies a MariaDB database to SQLite |
+| `schema-changes.sql` | Column additions for MariaDB (SQLite adds them itself) |
+| `pi/` | systemd units for the server, and the Raspberry Pi client (`setup.sh`, `tvchannel.sh`) |
+
+## Requirements
+
+- Linux, Python 3.11 or newer
+- ffmpeg and ffprobe (an NVIDIA GPU with `h264_nvenc` is used if present; set `VIDEO_ENCODER = "libx264"` in `playout.py` otherwise)
+- Python packages: `guessit`, `pymediainfo` (and `mysql-connector-python` only for MariaDB)
+- For the clients: a Raspberry Pi with composite output; `pi/setup.sh` is made for a Pi 4B or 3B+
+
+## Setting up the server
+
+1. Copy the files to `/opt/lineartv`.
+2. Create `/etc/lineartv.env` (plain `KEY=VALUE` lines, readable only by the account that runs the services):
+
+   ```
+   LINEARTV_SQLITE=/var/lib/lineartv/lineartv.db
+   LINEARTV_WEB_PASS=choose-a-password
+   # optional
+   LINEARTV_TMDB_KEY=your-tmdb-api-key
+   ```
+
+   For MariaDB instead of SQLite, set `LINEARTV_DB_HOST`, `LINEARTV_DB_NAME`, `LINEARTV_DB_USER` and `LINEARTV_DB_PASS`.
+3. Check the paths at the top of `lineartv.py` (`MEDIA_ROOT`, where day files are built) and in the service files. The file picker in the web interface shows `/tank/media` unless you add `--browse-root`.
+4. Install the services from `pi/` (`linear-web`, `linear-playout`, `linear-build` with its timer, and optionally `linear-tuner` and `linear-guide`). Set `User=` in each to the account that runs them. Every unit file has the install commands at the top.
+5. Open `http://SERVER:7070/`, add a channel, add shows and commercials, set up the plan, and generate the schedule.
+
+## Setting up a Raspberry Pi client
+
+On Raspberry Pi OS Lite, copy the `pi/` folder over and run:
+
+```
+sudo ./setup.sh CHANNEL SERVER        # e.g. sudo ./setup.sh 3 10.0.10.5
+```
+
+The Pi then plays `http://SERVER:8000+CHANNEL/` on its composite output from boot. `--readonly` makes the SD card read-only, so pulling the power can't corrupt it. Settings are in `tvchannel.conf`.
+
+## Command-line help
+
+Every tool lists its commands with `--help`, e.g. `python3 addcontent.py --help` or `python3 schedule.py plan --help`.

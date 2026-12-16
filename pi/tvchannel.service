@@ -1,0 +1,18 @@
+[Unit]
+Description=Linear TV channel on composite output
+Wants=network-online.target
+After=network-online.target sound.target
+# never give up restarting
+StartLimitIntervalSec=0
+
+[Service]
+User=tv
+SupplementaryGroups=video audio render
+ExecStart=/usr/local/bin/tvchannel.sh
+Restart=always
+RestartSec=2
+# a place for mpv's shader cache (the tv user has no home folder)
+CacheDirectory=tvchannel
+
+[Install]
+WantedBy=multi-user.target

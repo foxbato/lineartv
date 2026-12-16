@@ -1,0 +1,31 @@
+# SERVER side (not the Pi): plays out every enabled channel.
+#
+# Channel N is served at http://<server>:8000+N/ (channel 1 -> 8001); the Pis
+# pull from there. Channels are switched on and off with channels.py; this
+# service notices within a minute, no restart needed.
+#
+#   sudo cp linear-playout.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now linear-playout
+# Logs (including who's watching): journalctl -u linear-playout -f
+#
+# Change the paths below to where the scripts live, and User= to an account
+# that can read /tank/media/temp/cable. It reads the channels table, so it
+# needs the database password in /etc/lineartv.env (see linear-build.service).
+
+[Unit]
+Description=Linear TV playout (all enabled channels)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=lineartv
+EnvironmentFile=/etc/lineartv.env
+WorkingDirectory=/opt/lineartv
+ExecStart=/usr/bin/python3 -u /opt/lineartv/playout.py serve
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

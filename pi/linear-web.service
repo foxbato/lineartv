@@ -1,0 +1,33 @@
+# SERVER side: the web interface (channels, plan, seasons, content library).
+# Open http://SERVER:7070/ and log in with LINEARTV_WEB_PASS.
+#
+# Add the password to /etc/lineartv.env (the file linear-build already uses):
+#   LINEARTV_DB_PASS=yourdbpassword
+#   LINEARTV_WEB_PASS=a-password-for-the-web-page
+# then:
+#   sudo cp linear-web.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now linear-web
+# Logs:  journalctl -u linear-web
+#
+# It listens on every address. To limit it to the server VLAN, add
+# --bind 10.0.10.5 (the server's address there) to ExecStart.
+# The file picker shows /tank/media; add --browse-root /other/folder for more.
+
+[Unit]
+Description=Linear TV web interface
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=lineartv
+EnvironmentFile=/etc/lineartv.env
+WorkingDirectory=/opt/lineartv
+# preview frames and job logs go in /var/lib/lineartv-web
+StateDirectory=lineartv-web
+ExecStart=/usr/bin/python3 -u /opt/lineartv/web.py --port 7070 --datadir /var/lib/lineartv-web
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

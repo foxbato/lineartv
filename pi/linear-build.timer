@@ -1,0 +1,10 @@
+[Unit]
+Description=Linear TV nightly day-file build, shortly after midnight
+
+[Timer]
+OnCalendar=*-*-* 00:10:00
+# if the server was off at 00:10, run as soon as it's back
+Persistent=true
+
+[Install]
+WantedBy=timers.target
