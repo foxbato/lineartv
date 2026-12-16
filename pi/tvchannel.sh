@@ -4,6 +4,7 @@ set -u
 
 CONF=/boot/firmware/tvchannel.conf
 [ -f "$CONF" ] || CONF=/boot/tvchannel.conf
+SHARE=/usr/local/share/tvchannel
 
 SERVER=""
 CHANNEL=1
@@ -12,6 +13,8 @@ VOLUME_DB=0
 MONO=1
 DRM_MODE=""
 HWDEC="v4l2m2m-copy"
+BARS="$SHARE/colorbars.png"
+RETRY=5
 if [ -f "$CONF" ]; then
     # strip Windows line endings in case the file was edited on a PC
     # shellcheck source=/dev/null
@@ -27,8 +30,9 @@ if [ -z "$STREAM" ]; then
 fi
 echo "tvchannel: channel ${CHANNEL}, ${STREAM}"
 
-# If nothing arrives for 10 s, mpv exits and systemd restarts it, so it
-# reconnects cleanly when the server comes back.
+# mpv keeps running: if nothing arrives for 10 s, or the server can't be
+# reached, tvchannel.lua puts up colour bars and switches back to the channel
+# as soon as the server is sending again (checked every RETRY seconds).
 NETOPT=()
 case "$STREAM" in
     udp://*\?*) URL="${STREAM}&timeout=10000000" ;;
@@ -58,4 +62,8 @@ exec mpv --no-config \
     --ao=alsa --audio-device=alsa/plughw:CARD=Headphones,DEV=0 --audio-channels=stereo "${AUDIOOPT[@]}" \
     --osd-level=0 --no-osc --no-input-default-bindings --input-terminal=no \
     --msg-level=all=warn "${NETOPT[@]}" \
-    "$URL"
+    --idle=yes --image-display-duration=inf \
+    --script="$SHARE/tvchannel.lua" \
+    --script-opts-append=tvchannel-stream="$URL" \
+    --script-opts-append=tvchannel-bars="$BARS" \
+    --script-opts-append=tvchannel-retry="$RETRY"

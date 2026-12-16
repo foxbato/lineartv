@@ -39,7 +39,7 @@ echo "setup: $MODEL, channel $CH from $SERVER"
 
 # --- packages -------------------------------------------------------------
 apt-get update
-apt-get install -y mpv alsa-utils
+apt-get install -y mpv alsa-utils curl
 
 # --- config.txt: composite output and analog audio ---------------------------
 [ -f "$CFG.orig" ] || cp "$CFG" "$CFG.orig"
@@ -79,6 +79,10 @@ for opt in "video=Composite-1:720x480@60ie" "vc4.tv_norm=NTSC" \
         sed -i "1 s|\$| ${opt}|" "$CMDLINE"
     fi
 done
+# hardly any boot text on the TV before the channel (or its colour bars) starts
+grep -qE "(^| )quiet( |$)" "$CMDLINE" || sed -i "1 s|\$| quiet|" "$CMDLINE"
+grep -qE "(^| )loglevel=" "$CMDLINE" || sed -i "1 s|\$| loglevel=3|" "$CMDLINE"
+grep -qE "(^| )logo.nologo( |$)" "$CMDLINE" || sed -i "1 s|\$| logo.nologo|" "$CMDLINE"
 
 # --- service user and files -------------------------------------------------
 if ! id tv >/dev/null 2>&1; then
@@ -89,6 +93,8 @@ for g in video audio render; do
 done
 
 install -m 755 "$HERE/tvchannel.sh" /usr/local/bin/tvchannel.sh
+install -d -m 755 /usr/local/share/tvchannel
+install -m 644 "$HERE/tvchannel.lua" "$HERE/colorbars.png" /usr/local/share/tvchannel/
 install -m 644 "$HERE/tvchannel.service" /etc/systemd/system/tvchannel.service
 CONF="$BOOT/tvchannel.conf"
 [ -f "$CONF" ] || cp "$HERE/tvchannel.conf" "$CONF"
@@ -99,8 +105,8 @@ else
     printf '\nSERVER=%s\n' "$SERVER" >> "$CONF"
 fi
 
-# black screen between mpv restarts instead of a login prompt on the TV
-# (SSH still works)
+# no login prompt on the TV (SSH still works); colour bars cover the screen
+# whenever the channel isn't playing
 systemctl disable getty@tty1.service >/dev/null 2>&1 || true
 
 systemctl daemon-reload
