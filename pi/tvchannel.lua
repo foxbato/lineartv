@@ -5,6 +5,10 @@
 -- every few seconds whether the server is sending again, and switches back.
 -- So the screen never falls back to the Linux console.
 --
+-- tvremote.py changes channels through mpv's control socket:
+--   script-message tvchannel-tune URL        play this stream instead
+--   script-message tvchannel-osd TEXT [SECS]  show TEXT top-right (the channel number)
+--
 -- Options (--script-opts-append=tvchannel-NAME=VALUE):
 --   stream  the channel's address
 --   bars    the image shown meanwhile
@@ -71,6 +75,34 @@ mp.register_event("end-file", function(event)
         end
         mp.msg.warn("tvchannel: the stream stopped (" .. why .. "); colour bars until it's back")
         load("bars")
+    end
+end)
+
+-- the channel number, top-right in big green digits like an 80s TV
+local osd = mp.create_osd_overlay("ass-events")
+osd.res_x, osd.res_y = 720, 480
+local osd_timer = nil
+
+local function showtext(text, secs)
+    if osd_timer then
+        osd_timer:kill()
+    end
+    osd.data = "{\\an9\\pos(684,36)\\fnDejaVu Sans Mono\\fs64\\b1\\1c&H33FF33&\\3c&H000000&\\bord3\\shad0}"
+        .. tostring(text):gsub("[{}\\]", "")
+    osd:update()
+    osd_timer = mp.add_timeout(tonumber(secs) or 3, function()
+        osd:remove()
+    end)
+end
+
+mp.register_script_message("tvchannel-osd", function(text, secs)
+    showtext(text or "", secs)
+end)
+
+mp.register_script_message("tvchannel-tune", function(url)
+    if url and url ~= "" then
+        stream = url
+        load("stream")
     end
 end)
 

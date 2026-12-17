@@ -1,0 +1,371 @@
+#!/usr/bin/env python3
+"""Change channels on a channel box with an IR remote (or any keyboard-like
+device, e.g. a FLIRC USB receiver). Started by tvremote.service.
+
+Buttons: digits (tune after a moment, or at OK), CH+ / CH-, LAST (the
+previous channel), INFO (show the channel number). The number shows top-right
+in green for a few seconds, like an 80s TV. The player itself is mpv, run by
+tvchannel.sh; this tells it what to play through its control socket.
+
+The channels: CHANNELS="2 3 12" in tvchannel.conf, else the server's list of
+channels on the air (its tuner, port 5004), else just CHANNEL.
+
+Any remote works: run  sudo tvremote.py --learn  once and press each button
+when asked. Remotes the kernel already knows (e.g. Windows Media Center ones)
+and keyboards work without learning: digits, PageUp/PageDown or arrows, Enter,
+Backspace, I.
+"""
+import json
+import os
+import re
+import selectors
+import socket
+import sys
+import time
+import urllib.request
+
+CONF_PATHS = ("/boot/firmware/tvchannel.conf", "/boot/tvchannel.conf")
+KEYS_PATHS = ("/boot/firmware/tvremote.keys", "/boot/tvremote.keys")
+STATE = "/var/lib/tvremote/channel"          # last channel, read by tvchannel.sh at start
+MPV_SOCKET = "/run/tvchannel/mpv.sock"
+DIGIT_WAIT = 2.0       # seconds after the last digit before tuning
+MAX_DIGITS = 3
+OSD_SECS = 3.0
+SAVE_AFTER = 10.0      # seconds on a channel before it's remembered (no writes while flipping)
+REPEAT_GAP = 0.25      # an IR code again within this is the button still held, not a new press
+HOLD_REPEAT = 0.5      # CH+/CH- held this long starts repeating
+
+ACTIONS = ("1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "chup", "chdown", "ok", "last", "info")
+LEARN_NAMES = {"chup": "CH+ (channel up)", "chdown": "CH- (channel down)", "ok": "OK / Enter",
+               "last": "LAST / Recall (previous channel)", "info": "INFO / Display"}
+
+# keys the kernel or a keyboard already reports
+KEYMAP = {**{f"KEY_{d}": d for d in "0123456789"}, **{f"KEY_NUMERIC_{d}": d for d in "0123456789"},
+          **{f"KEY_KP{d}": d for d in "0123456789"},
+          "KEY_CHANNELUP": "chup", "KEY_PAGEUP": "chup", "KEY_UP": "chup",
+          "KEY_CHANNELDOWN": "chdown", "KEY_PAGEDOWN": "chdown", "KEY_DOWN": "chdown",
+          "KEY_ENTER": "ok", "KEY_KPENTER": "ok", "KEY_OK": "ok", "KEY_SELECT": "ok",
+          "KEY_LAST": "last", "KEY_PREVIOUS": "last", "KEY_BACK": "last", "KEY_BACKSPACE": "last",
+          "KEY_INFO": "info", "KEY_I": "info", "KEY_EPG": "info"}
+
+
+def readconf():
+    """tvchannel.conf as a dict (KEY=VALUE lines, as the shell reads them)."""
+    conf = {}
+    for path in CONF_PATHS:
+        if os.path.isfile(path):
+            for line in open(path, encoding="utf-8", errors="replace"):
+                m = re.match(r"\s*([A-Z_]+)=(.*)$", line.strip().replace("\r", ""))
+                if m:
+                    conf[m.group(1)] = m.group(2).strip().strip("\"'")
+            break
+    return conf
+
+
+def channellist(conf):
+    """The channels CH+/CH- step through, in order."""
+    want = [int(n) for n in re.findall(r"\d+", conf.get("CHANNELS", ""))]
+    if not want and conf.get("SERVER"):
+        try:
+            url = f"http://{conf['SERVER']}:5004/lineup.json"
+            with urllib.request.urlopen(url, timeout=5) as r:
+                want = [int(float(c["GuideNumber"])) for c in json.load(r)]
+        except (OSError, ValueError, KeyError, TypeError):
+            want = []
+    if not want:
+        want = [int(conf.get("CHANNEL", "1") or 1)]
+    return sorted(set(n for n in want if 1 <= n <= 254))
+
+
+def loadkeys():
+    """Learned codes: {scancode (int): action}."""
+    keys = {}
+    for path in KEYS_PATHS:
+        if os.path.isfile(path):
+            for line in open(path, encoding="utf-8", errors="replace"):
+                parts = line.split("#")[0].split()
+                if len(parts) == 2 and parts[1] in ACTIONS:
+                    try:
+                        keys[int(parts[0], 0)] = parts[1]
+                    except ValueError:
+                        pass
+            break
+    return keys
+
+
+class Tuner:
+    """What the buttons do. send(list) gives mpv a command; save(n) remembers
+    the channel. Times are passed in, so this can be tried without a Pi."""
+
+    def __init__(self, channels, current, url, send, save=None):
+        self.channels = channels
+        self.current = current
+        self.previous = None
+        self.url = url                    # channel number -> stream address
+        self.send = send
+        self.save = save or (lambda n: None)
+        self.digits = ""
+        self.digits_at = 0.0
+        self.tuned_at = 0.0
+        self.saved = current
+
+    def osd(self, text, secs=OSD_SECS):
+        self.send(["script-message", "tvchannel-osd", text, f"{secs:g}"])
+
+    def tune(self, n, now):
+        if n is None or not 1 <= n <= 254:
+            self.osd(str(self.current))
+            return
+        if n != self.current:
+            self.previous, self.current = self.current, n
+            self.send(["script-message", "tvchannel-tune", self.url(n)])
+            self.tuned_at = now
+        self.osd(str(n))
+
+    def step(self, direction, now):
+        chans = self.channels or [self.current]
+        if self.current in chans:
+            i = (chans.index(self.current) + direction) % len(chans)
+        else:                                   # on a channel outside the list: the next one in it
+            later = [c for c in chans if (c > self.current if direction > 0 else c < self.current)]
+            i = chans.index(later[0] if direction > 0 else later[-1]) if later else (0 if direction > 0 else -1)
+        self.tune(chans[i], now)
+
+    def press(self, action, now):
+        if action.isdigit():
+            if len(self.digits) >= MAX_DIGITS:
+                self.digits = ""
+            self.digits += action
+            self.digits_at = now
+            shown = self.digits + "-" * (MAX_DIGITS - len(self.digits)) if len(self.digits) < MAX_DIGITS else self.digits
+            self.osd(shown, DIGIT_WAIT + 1)
+            if len(self.digits) == MAX_DIGITS:
+                self.commit(now)
+            return
+        if action == "ok" and self.digits:
+            self.commit(now)
+            return
+        self.digits = ""
+        if action == "chup":
+            self.step(+1, now)
+        elif action == "chdown":
+            self.step(-1, now)
+        elif action == "last":
+            self.tune(self.previous, now)
+        elif action in ("info", "ok"):
+            self.osd(str(self.current))
+
+    def commit(self, now):
+        n = int(self.digits)
+        self.digits = ""
+        self.tune(n, now)
+
+    def tick(self, now):
+        """Called often: tunes a typed number after the pause; remembers the channel."""
+        if self.digits and now - self.digits_at >= DIGIT_WAIT:
+            self.commit(now)
+        if self.current != self.saved and now - self.tuned_at >= SAVE_AFTER:
+            self.save(self.current)
+            self.saved = self.current
+
+
+class Presses:
+    """Turns input events into presses: an IR code repeating while a button is
+    held counts once (CH+/CH- repeat after HOLD_REPEAT); a learned code wins
+    over the key the kernel maps it to, so a press isn't counted twice."""
+
+    def __init__(self, learned):
+        self.learned = learned
+        self.last = {}                    # code -> (first seen, last seen, last action time)
+
+    def frame(self, scancode, keyname, keyvalue, now):
+        """One input report: scancode (IR) and/or a key (name, 1 down / 2 repeat / 0 up).
+        Returns the action, or None."""
+        if scancode is not None and scancode in self.learned:
+            return self._repeat(("scan", scancode), self.learned[scancode], now)
+        if keyname and keyname in KEYMAP and keyvalue in (1, 2):
+            action = KEYMAP[keyname]
+            if keyvalue == 2:
+                return action if action in ("chup", "chdown") else None
+            return action
+        return None
+
+    def _repeat(self, code, action, now):
+        first, seen, acted = self.last.get(code, (now, -1e9, -1e9))
+        if now - seen > REPEAT_GAP:                 # a new press
+            self.last[code] = (now, now, now)
+            return action
+        self.last[code] = (first, now, acted)
+        if action in ("chup", "chdown") and now - first >= HOLD_REPEAT and now - acted >= 0.2:
+            self.last[code] = (first, now, now)
+            return action
+        return None
+
+
+def mpvsender(path=MPV_SOCKET):
+    """A function sending a command to mpv; quietly retries until mpv is up."""
+    state = {"sock": None}
+
+    def send(cmd):
+        for _ in range(2):
+            try:
+                if state["sock"] is None:
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s.connect(path)
+                    s.setblocking(False)
+                    state["sock"] = s
+                state["sock"].sendall((json.dumps({"command": cmd}) + "\n").encode())
+                try:
+                    while state["sock"].recv(65536):     # drop mpv's replies and events
+                        pass
+                except BlockingIOError:
+                    pass
+                return True
+            except OSError:
+                if state["sock"] is not None:
+                    state["sock"].close()
+                state["sock"] = None
+        print(f"tvremote: the player isn't answering ({path}); is tvchannel running?", flush=True)
+        return False
+    return send
+
+
+def savechannel(n):
+    try:
+        os.makedirs(os.path.dirname(STATE), exist_ok=True)
+        with open(STATE + ".tmp", "w") as f:
+            f.write(f"{n}\n")
+        os.replace(STATE + ".tmp", STATE)
+    except OSError as ex:
+        print(f"tvremote: can't remember channel {n}: {ex}", flush=True)
+
+
+def opendevices(evdev):
+    """Input devices with keys or IR codes (remotes, keyboards, FLIRC)."""
+    devs = []
+    for path in evdev.list_devices():
+        try:
+            d = evdev.InputDevice(path)
+        except OSError:
+            continue
+        caps = d.capabilities()
+        if evdev.ecodes.EV_KEY in caps or evdev.ecodes.EV_MSC in caps:
+            devs.append(d)
+        else:
+            d.close()
+    return devs
+
+
+def events(evdev):
+    """Yields (scancode, keyname, keyvalue) per input report, from every
+    device; None every 0.1 s so timers run. Picks up devices plugged in later."""
+    sel = selectors.DefaultSelector()
+    known = {}
+    rescan = 0.0
+    pending = {}
+    while True:
+        now = time.monotonic()
+        if now >= rescan:
+            for d in opendevices(evdev):
+                if d.path in known:
+                    d.close()
+                    continue
+                known[d.path] = d
+                sel.register(d, selectors.EVENT_READ)
+                print(f"tvremote: listening to {d.name} ({d.path})", flush=True)
+            rescan = now + 10
+        ready = sel.select(timeout=0.1)
+        if not ready:
+            yield None
+            continue
+        for key, _ in ready:
+            d = key.fileobj
+            try:
+                for ev in d.read():
+                    p = pending.setdefault(d.path, [None, None, None])
+                    if ev.type == evdev.ecodes.EV_MSC and ev.code == evdev.ecodes.MSC_SCAN:
+                        p[0] = ev.value
+                    elif ev.type == evdev.ecodes.EV_KEY:
+                        name = evdev.ecodes.KEY.get(ev.code)
+                        p[1] = name[0] if isinstance(name, list) else name
+                        p[2] = ev.value
+                    elif ev.type == evdev.ecodes.EV_SYN:
+                        if p != [None, None, None]:
+                            yield tuple(p)
+                        pending[d.path] = [None, None, None]
+            except OSError:                      # unplugged
+                sel.unregister(d)
+                known.pop(d.path, None)
+                d.close()
+
+
+def learn(evdev):
+    """Press each button once; writes tvremote.keys on the boot partition."""
+    path = next((p for p in KEYS_PATHS if os.path.isdir(os.path.dirname(p))), KEYS_PATHS[0])
+    print("Point the remote at the receiver and press each button when asked.\n"
+          "If a button isn't on your remote, wait 10 seconds to skip it.\n")
+    learned = {}
+    stream = events(evdev)
+    for action in ACTIONS:
+        label = LEARN_NAMES.get(action, f"the {action} button")
+        print(f"Press {label} ...", end=" ", flush=True)
+        deadline = time.monotonic() + 10
+        got = None
+        while time.monotonic() < deadline and got is None:
+            ev = next(stream)
+            if ev and ev[0] is not None and ev[0] not in learned:
+                got = ev[0]
+        if got is None:
+            print("skipped")
+            continue
+        learned[got] = action
+        print(f"code {got:#x}")
+        quiet = time.monotonic() + 0.6                 # let the button's repeats pass
+        while time.monotonic() < quiet:
+            next(stream)
+    if not learned:
+        print("\nNo IR codes came in. Is the receiver wired up, and was setup.sh run with --ir?\n"
+              "(Keyboards and FLIRC receivers need no learning.)")
+        return 1
+    with open(path, "w") as f:
+        f.write("# tvremote: IR code and what it does (written by tvremote.py --learn)\n")
+        for code, action in learned.items():
+            f.write(f"{code:#x} {action}\n")
+    print(f"\nSaved {len(learned)} buttons to {path}. Restart: sudo systemctl restart tvremote")
+    return 0
+
+
+def main(argv):
+    try:
+        import evdev
+    except ImportError:
+        print("tvremote: python3-evdev isn't installed (sudo apt install python3-evdev)", file=sys.stderr)
+        return 1
+    if "--learn" in argv:
+        return learn(evdev)
+    conf = readconf()
+    if not conf.get("SERVER"):
+        print("tvremote: set SERVER in tvchannel.conf to change channels with the remote", flush=True)
+        while True:
+            time.sleep(3600)
+    channels = channellist(conf)
+    try:
+        current = int(open(STATE).read().strip())
+    except (OSError, ValueError):
+        current = int(conf.get("CHANNEL", "1") or 1)
+    url = lambda n: f"http://{conf['SERVER']}:{8000 + n}/"
+    tuner = Tuner(channels, current, url, mpvsender(), savechannel)
+    presses = Presses(loadkeys())
+    print(f"tvremote: channels {' '.join(map(str, channels))}; on {current}; "
+          f"{len(presses.learned)} learned buttons", flush=True)
+    for ev in events(evdev):
+        now = time.monotonic()
+        if ev is not None:
+            action = presses.frame(ev[0], ev[1], ev[2], now)
+            if action:
+                tuner.press(action, now)
+        tuner.tick(now)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -20,6 +20,12 @@ if [ -f "$CONF" ]; then
     # shellcheck source=/dev/null
     . <(tr -d '\r' < "$CONF")
 fi
+# the channel the remote last left it on (tvremote.py), if any
+LAST=/var/lib/tvremote/channel
+if [ -z "$STREAM" ] && [ -r "$LAST" ]; then
+    n="$(tr -dc '0-9' < "$LAST")"
+    [ -n "$n" ] && [ "$n" -ge 1 ] && [ "$n" -le 254 ] && CHANNEL="$n"
+fi
 if [ -z "$STREAM" ]; then
     if [ -z "$SERVER" ]; then
         echo "tvchannel: set SERVER (or STREAM) in $CONF" >&2
@@ -63,6 +69,7 @@ exec mpv --no-config \
     --osd-level=0 --no-osc --no-input-default-bindings --input-terminal=no \
     --msg-level=all=warn "${NETOPT[@]}" \
     --idle=yes --image-display-duration=inf \
+    --input-ipc-server="${RUNTIME_DIRECTORY:-/tmp}/mpv.sock" \
     --script="$SHARE/tvchannel.lua" \
     --script-opts-append=tvchannel-stream="$URL" \
     --script-opts-append=tvchannel-bars="$BARS" \

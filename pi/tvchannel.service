@@ -13,6 +13,8 @@ Restart=always
 RestartSec=2
 # a place for mpv's shader cache (the tv user has no home folder)
 CacheDirectory=tvchannel
+# mpv's control socket, for tvremote (the IR remote)
+RuntimeDirectory=tvchannel
 
 [Install]
 WantedBy=multi-user.target

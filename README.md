@@ -30,7 +30,7 @@ Run your own retro cable TV channels from a video library: shows, movies, commer
 | `widecheck.py` | Diagnostic: shows how full-frame 16:9 parts are detected |
 | `migrate-sqlite.py` | Copies a MariaDB database to SQLite |
 | `schema-changes.sql` | Column additions for MariaDB (SQLite adds them itself) |
-| `pi/` | systemd units for the server, and the Raspberry Pi client (`setup.sh`, `tvchannel.sh`) |
+| `pi/` | systemd units for the server, and the Raspberry Pi client (`setup.sh`, `tvchannel.sh`, `tvremote.py` for an IR remote) |
 
 ## Requirements
 
@@ -68,6 +68,10 @@ The Pi then plays `http://SERVER:8000+CHANNEL/` on its composite output from boo
 
 - `--readonly` makes the SD card read-only, so pulling the power can't corrupt it.
 - `--no-console` keeps the Linux text console off the screen altogether (on every output, HDMI too); `--console` brings it back. SSH works either way.
+
+- `--ir` turns on an IR receiver (e.g. a TSOP38238) on GPIO 17 (`--ir=GPIO` for another pin): OUT to pin 11, VCC to pin 1 (3.3 V), GND to pin 6. Then teach it your remote once with `sudo tvremote.py --learn`.
+
+With a remote (or a keyboard, or a USB receiver like a FLIRC) the box changes channels like an old TV: type a number, CH+ / CH−, LAST for the previous channel, INFO to show the number, which appears top-right in green. CH+ / CH− step through the channels on the air at the server, or the ones listed in `CHANNELS`, and the box comes back on the last channel after a power cut (unless `--readonly`).
 
 Settings are in `tvchannel.conf`.
 
