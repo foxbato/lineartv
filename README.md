@@ -49,6 +49,7 @@ Run your own retro cable TV channels from a video library: shows, movies, commer
    LINEARTV_WEB_PASS=choose-a-password
    # optional
    LINEARTV_TMDB_KEY=your-tmdb-api-key
+   LINEARTV_BUILD_JOBS=2      # channels whose day files are built at the same time
    ```
 
    For MariaDB instead of SQLite, set `LINEARTV_DB_HOST`, `LINEARTV_DB_NAME`, `LINEARTV_DB_USER` and `LINEARTV_DB_PASS`.

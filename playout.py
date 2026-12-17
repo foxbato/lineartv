@@ -17,6 +17,7 @@ import re
 import glob
 import random
 import subprocess
+import sys
 import time
 import queue
 import shutil
@@ -1179,15 +1180,71 @@ def buildday(channel, date):
     return mkstream(channel, day, cleanup=True)
 
 
-def nightly(channels=None, today=None):
+def _buildjobs():
+    try:
+        return max(1, int(os.environ.get("LINEARTV_BUILD_JOBS") or 2))
+    except ValueError:
+        return 2
+
+
+def nightly(channels=None, today=None, jobs=None):
     """Run once a day, shortly after midnight, for each channel:
     regenerate the next season's schedule if it starts within a week (see
     schedule.py), build today's file first if it's missing (e.g. a new
-    channel), build tomorrow's file, and delete yesterday's."""
-    import schedule
+    channel), build tomorrow's file, and delete yesterday's.
+    jobs: how many channels are built at the same time, each in its own
+    process (LINEARTV_BUILD_JOBS, default 2). Returns the failed channels."""
     today = today or datetime.now().date()
     if not channels:
         channels = enabledchannels()
+    jobs = _buildjobs() if jobs is None else max(1, jobs)
+    if jobs == 1 or len(channels) <= 1:
+        return _nightlychannels(channels, today)
+    return _nightlyparallel(channels, today, jobs)
+
+
+def _nightlycmd(channel, today):
+    """The command that builds one channel's nightly files (a process of its own)."""
+    return [sys.executable, "-u", os.path.abspath(__file__), "nightly", "--jobs", "1",
+            "--date", today.isoformat(), str(channel)]
+
+
+def _nightlyparallel(channels, today, jobs):
+    """Up to `jobs` channels at once, one process each; their output is passed
+    on line by line, each line marked with its channel."""
+    print(f"nightly: building {len(channels)} channels, {jobs} at a time", flush=True)
+    pending, running, failed = list(channels), {}, []
+    lock = threading.Lock()
+
+    def relay(channel, proc):
+        for line in proc.stdout:
+            with lock:
+                print(f"[ch {channel}] {line.rstrip()}", flush=True)
+
+    while pending or running:
+        while pending and len(running) < jobs:
+            channel = pending.pop(0)
+            proc = subprocess.Popen(_nightlycmd(channel, today), stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True, bufsize=1)
+            t = threading.Thread(target=relay, args=(channel, proc), daemon=True)
+            t.start()
+            running[channel] = (proc, t)
+        time.sleep(0.5)
+        for channel, (proc, t) in list(running.items()):
+            if proc.poll() is not None:
+                t.join()
+                del running[channel]
+                if proc.returncode != 0:
+                    failed.append(channel)
+    if failed:
+        print(f"nightly: failed for channel{'s' if len(failed) > 1 else ''} {', '.join(map(str, sorted(failed)))}",
+              flush=True)
+    return failed
+
+
+def _nightlychannels(channels, today):
+    """One channel after another, in this process."""
+    import schedule
     failed = []
     for channel in channels:
         # one channel's failure mustn't stop the others getting tomorrow's file
@@ -1195,8 +1252,10 @@ def nightly(channels=None, today=None):
             schedule.regenerate_if_due(channel, today)
             chdir = MEDIA_ROOT + "/ch" + chanstr(channel)
             if not os.path.exists(f"{chdir}/{DAYNAMES[today.weekday()]}.ts"):
-                buildday(channel, today)
-            buildday(channel, today + timedelta(days=1))
+                if not buildday(channel, today):
+                    raise RuntimeError(f"today's file ({today}) wasn't built")
+            if not buildday(channel, today + timedelta(days=1)):
+                raise RuntimeError(f"tomorrow's file ({today + timedelta(days=1)}) wasn't built")
             old = f"{chdir}/{DAYNAMES[(today - timedelta(days=1)).weekday()]}.ts"
             if os.path.exists(old):
                 os.remove(old)
@@ -1634,8 +1693,10 @@ def main(argv):
              "       playout.py serve CHANNEL [PORT]        serve one channel\n"
              "       playout.py stream CHANNEL [DEST]       push one channel as UDP to DEST\n"
              "       playout.py build CHANNEL YYYY-MM-DD    build the day file for that date\n"
-             "       playout.py nightly [CHANNEL...]        build tomorrow, delete yesterday\n"
-             "                                              (every enabled channel if none given)")
+             "       playout.py nightly [--jobs N] [CHANNEL...]\n"
+             "                                              build tomorrow, delete yesterday (every enabled\n"
+             "                                              channel if none given; N channels at a time,\n"
+             "                                              default LINEARTV_BUILD_JOBS or 2)")
     cmd = argv[0] if argv else ""
     args = argv[1:]
     if cmd == "serve" and not args:
@@ -1655,8 +1716,23 @@ def main(argv):
             print(usage)
             return 2
         return 0 if buildday(int(args[0]), date) else 1
-    if cmd == "nightly" and all(a.isdigit() for a in args):
-        return 1 if nightly([int(a) for a in args] or None) else 0
+    if cmd == "nightly":
+        jobs, today, chans = None, None, []
+        it = iter(args)
+        try:
+            for a in it:
+                if a == "--jobs":
+                    jobs = int(next(it))
+                elif a == "--date":
+                    today = datetime.strptime(next(it), "%Y-%m-%d").date()
+                elif a.isdigit():
+                    chans.append(int(a))
+                else:
+                    raise ValueError(a)
+        except (ValueError, StopIteration):
+            print(usage)
+            return 2
+        return 1 if nightly(chans or None, today, jobs) else 0
     print(usage)
     return 2
 
