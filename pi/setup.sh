@@ -1,7 +1,7 @@
 #!/bin/bash
 # Turn a fresh Raspberry Pi OS Lite install into a channel box.
 #
-#   sudo ./setup.sh CHANNEL SERVER [--readonly] [--no-console | --console] [--ir[=GPIO]]
+#   sudo ./setup.sh CHANNEL SERVER [--readonly] [--no-console | --console] [--ir[=GPIO]] [--display=TYPE]
 #   e.g. sudo ./setup.sh 3 10.0.10.5     -> plays http://10.0.10.5:8003/
 #
 # Run it from the folder holding tvchannel.sh, tvchannel.service and
@@ -23,12 +23,22 @@
 # pin 11, VCC to pin 1 (3.3 V), GND to pin 6. --ir=GPIO for another pin.
 # Then teach it your remote once: sudo tvremote.py --learn
 # Keyboards and USB receivers that act as one (FLIRC) work without --ir.
+#
+# --display=TYPE shows the channel number on a 7-segment display:
+#   --display=tm1637          TM1637 4-digit: CLK to GPIO 23 (pin 16), DIO to GPIO 24
+#                             (pin 18), VCC to 3.3 V (pin 17), GND (pin 20);
+#                             --display=tm1637:CLK,DIO for other GPIOs
+#   --display=ht16k33         HT16K33 backpack on I2C: SDA pin 3, SCL pin 5, VCC 3.3 V, GND
+#   --display=max7219         MAX7219 8-digit on SPI: DIN pin 19, CLK pin 23, CS pin 24
+#                             (CE0), VCC 5 V (pin 2), GND
+#   --display=none            no display
+# Brightness etc.: DISPLAY_* in tvchannel.conf.
 set -euo pipefail
 
 die() { echo "setup: $*" >&2; exit 1; }
 
 [ "$EUID" -eq 0 ] || die "run with sudo"
-USAGE="usage: sudo $0 CHANNEL(1-254) SERVER [--readonly] [--no-console | --console] [--ir[=GPIO]]"
+USAGE="usage: sudo $0 CHANNEL(1-254) SERVER [--readonly] [--no-console | --console] [--ir[=GPIO]] [--display=TYPE]"
 CH="${1:-}"
 SERVER="${2:-}"
 [[ "$CH" =~ ^[0-9]+$ ]] && (( CH >= 1 && CH <= 254 )) || die "$USAGE"
@@ -36,12 +46,18 @@ SERVER="${2:-}"
 READONLY=0
 NOCONSOLE=""          # 1: hide the console, 0: show it again, "": leave as it is
 IRPIN=""              # GPIO of an IR receiver (--ir)
+DISP=""               # 7-segment display (--display): tm1637, ht16k33, max7219, none
+DISPPINS=""
 for arg in "${@:3}"; do
     case "$arg" in
         --readonly)   READONLY=1 ;;
         --no-console) NOCONSOLE=1 ;;
         --console)    NOCONSOLE=0 ;;
         --ir)         IRPIN=17 ;;
+        --display=*)  DISP="${arg#--display=}"
+                      if [[ "$DISP" == tm1637:* ]]; then DISPPINS="${DISP#tm1637:}"; DISP=tm1637; fi
+                      [[ "$DISP" =~ ^(tm1637|ht16k33|max7219|none)$ ]] || die "--display=tm1637, ht16k33, max7219 or none"
+                      [ -z "$DISPPINS" ] || [[ "$DISPPINS" =~ ^[0-9]+,[0-9]+$ ]] || die "--display=tm1637:CLK,DIO, e.g. tm1637:23,24" ;;
         --ir=*)       IRPIN="${arg#--ir=}"
                       [[ "$IRPIN" =~ ^[0-9]+$ ]] && (( IRPIN <= 27 )) || die "--ir=GPIO: a GPIO number, 0-27" ;;
         *)            die "$USAGE" ;;
@@ -49,7 +65,7 @@ for arg in "${@:3}"; do
 done
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-for f in tvchannel.sh tvchannel.service tvchannel.conf tvchannel.lua colorbars.png tvremote.py tvremote.service; do
+for f in tvchannel.sh tvchannel.service tvchannel.conf tvchannel.lua colorbars.png tvremote.py tvremote.service tvdisplay.py; do
     [ -f "$HERE/$f" ] || die "missing $f next to setup.sh"
 done
 
@@ -62,7 +78,7 @@ echo "setup: $MODEL, channel $CH from $SERVER"
 
 # --- packages -------------------------------------------------------------
 apt-get update
-apt-get install -y mpv alsa-utils curl python3-evdev ir-keytable
+apt-get install -y mpv alsa-utils curl python3-evdev ir-keytable python3-lgpio python3-spidev
 
 # --- config.txt: composite output and analog audio ---------------------------
 [ -f "$CFG.orig" ] || cp "$CFG" "$CFG.orig"
@@ -117,6 +133,10 @@ if [ -n "$IRPIN" ]; then
     echo "setup: IR receiver on GPIO ${IRPIN} (from the next boot); then: sudo tvremote.py --learn"
 fi
 
+# the display's bus (its tvchannel.conf lines are written further down)
+[ "$DISP" = "ht16k33" ] && { grep -qE '^dtparam=i2c_arm=on' "$CFG" || addline "dtparam=i2c_arm=on"; }
+[ "$DISP" = "max7219" ] && { grep -qE '^dtparam=spi=on' "$CFG" || addline "dtparam=spi=on"; }
+
 if [ "$NOCONSOLE" = "1" ]; then
     # kernel messages to a console that's never shown, and the text console
     # mapped to a display that doesn't exist, so it never draws on the TV
@@ -150,8 +170,11 @@ install -m 755 "$HERE/tvchannel.sh" /usr/local/bin/tvchannel.sh
 install -d -m 755 /usr/local/share/tvchannel
 install -m 644 "$HERE/tvchannel.lua" "$HERE/colorbars.png" /usr/local/share/tvchannel/
 install -m 755 "$HERE/tvremote.py" /usr/local/bin/tvremote.py
+install -m 644 "$HERE/tvdisplay.py" /usr/local/bin/tvdisplay.py
 install -m 644 "$HERE/tvremote.service" /etc/systemd/system/tvremote.service
-getent group input >/dev/null && usermod -aG input tv
+for g in input gpio i2c spi; do
+    getent group "$g" >/dev/null && usermod -aG "$g" tv
+done
 install -m 644 "$HERE/tvchannel.service" /etc/systemd/system/tvchannel.service
 CONF="$BOOT/tvchannel.conf"
 [ -f "$CONF" ] || cp "$HERE/tvchannel.conf" "$CONF"
@@ -160,6 +183,23 @@ if grep -qE '^SERVER=' "$CONF"; then
     sed -i -E "s/^SERVER=.*/SERVER=${SERVER}/" "$CONF"
 else
     printf '\nSERVER=%s\n' "$SERVER" >> "$CONF"
+fi
+
+setconf() {   # KEY=VALUE in tvchannel.conf, replacing a set or commented-out line
+    if grep -qE "^#?${1}=" "$CONF"; then
+        sed -i -E "s|^#?${1}=.*|${1}=${2}|" "$CONF"
+    else
+        printf '%s=%s\n' "$1" "$2" >> "$CONF"
+    fi
+}
+if [ -n "$DISP" ]; then
+    if [ "$DISP" = "none" ]; then
+        setconf DISPLAY ""
+    else
+        setconf DISPLAY "$DISP"
+        [ -n "$DISPPINS" ] && setconf DISPLAY_PINS "$DISPPINS"
+    fi
+    echo "setup: 7-segment display: $DISP (from the next boot)"
 fi
 
 # no login prompt on the TV (SSH still works); colour bars cover the screen

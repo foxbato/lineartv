@@ -10,6 +10,9 @@ tvchannel.sh; this tells it what to play through its control socket.
 The channels: CHANNELS="2 3 12" in tvchannel.conf, else the server's list of
 channels on the air (its tuner, port 5004), else just CHANNEL.
 
+A 7-segment display (TM1637, HT16K33 or MAX7219: DISPLAY= in tvchannel.conf,
+see tvdisplay.py) shows the channel number, like a cable box.
+
 Any remote works: run  sudo tvremote.py --learn  once and press each button
 when asked. Remotes the kernel already knows (e.g. Windows Media Center ones)
 and keyboards work without learning: digits, PageUp/PageDown or arrows, Enter,
@@ -97,7 +100,7 @@ class Tuner:
     """What the buttons do. send(list) gives mpv a command; save(n) remembers
     the channel. Times are passed in, so this can be tried without a Pi."""
 
-    def __init__(self, channels, current, url, send, save=None):
+    def __init__(self, channels, current, url, send, save=None, display=None):
         self.channels = channels
         self.current = current
         self.previous = None
@@ -108,9 +111,19 @@ class Tuner:
         self.digits_at = 0.0
         self.tuned_at = 0.0
         self.saved = current
+        self.display = display                # a 7-segment display (tvdisplay), or None
+        self.showdisplay(str(current))
+
+    def showdisplay(self, text):
+        if self.display is not None:
+            try:
+                self.display.show(text)
+            except Exception as ex:           # a loose wire mustn't stop the remote
+                print(f"tvremote: the display isn't answering: {ex}", flush=True)
 
     def osd(self, text, secs=OSD_SECS):
         self.send(["script-message", "tvchannel-osd", text, f"{secs:g}"])
+        self.showdisplay(text)
 
     def tune(self, n, now):
         if n is None or not 1 <= n <= 254:
@@ -354,7 +367,15 @@ def main(argv):
     except (OSError, ValueError):
         current = int(conf.get("CHANNEL", "1") or 1)
     url = lambda n: f"http://{conf['SERVER']}:{8000 + n}/"
-    tuner = Tuner(channels, current, url, mpvsender(), savechannel)
+    display = None
+    try:
+        import tvdisplay
+        display = tvdisplay.fromconf(conf)
+        if display:
+            print(f"tvremote: showing the channel on a {type(display).__name__} display", flush=True)
+    except Exception as ex:
+        print(f"tvremote: no 7-segment display ({conf.get('DISPLAY')}): {ex}", flush=True)
+    tuner = Tuner(channels, current, url, mpvsender(), savechannel, display)
     presses = Presses(loadkeys())
     print(f"tvremote: channels {' '.join(map(str, channels))}; on {current}; "
           f"{len(presses.learned)} learned buttons", flush=True)

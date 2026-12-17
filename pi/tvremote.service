@@ -1,5 +1,5 @@
 [Unit]
-Description=Linear TV remote control (IR receiver or keyboard)
+Description=Linear TV remote control (IR receiver or keyboard) and channel display
 After=tvchannel.service
 StartLimitIntervalSec=0
 
@@ -9,6 +9,10 @@ SupplementaryGroups=input
 # let the IR receiver understand every common remote protocol (needs root: +)
 ExecStartPre=-+/usr/bin/ir-keytable -p all
 ExecStart=/usr/bin/python3 /usr/local/bin/tvremote.py
+# lgpio (the TM1637 display) needs a writable folder of its own
+RuntimeDirectory=tvremote
+WorkingDirectory=/run/tvremote
+Environment=LG_WD=/run/tvremote
 Restart=always
 RestartSec=2
 # the last channel, so the box comes back on it after a power cut
