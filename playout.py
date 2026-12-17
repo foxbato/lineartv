@@ -30,7 +30,7 @@ from pymediainfo import MediaInfo
 
 from lineartv import (dbquery, dbexec, LOUD_TARGET, loudtarget, MEDIA_ROOT, FRAME, DAYNAMES, chanstr, dayschedule, enabledchannels,
                       tstofloat, getlen, gettablelen, gettime, getchannel, logogeometry, catset, adtags,
-                      WIDE_DEFAULT, videogeometry, widemode, widefilters, langcode)
+                      WIDE_DEFAULT, videogeometry, widemode, widefilters, langcode, adwindows, inwindow)
 
 
 # ---------------------------------------------------------------------------
@@ -169,10 +169,39 @@ def present(rows, ctype):
     return out
 
 
+_ADSEASON = {"week": None, "windows": {}, "held": None}   # set by buildday for the day it builds
+
+
 def getcoms():
-    """(id, segments, categories) for every commercial whose file is there."""
-    return present(dbquery("SELECT id, segments, category, sourcepath FROM content WHERE type = %s",
+    """(id, segments, categories) for every commercial whose file is there
+    and that may air in the week being built (seasonal categories, e.g. xmas
+    only in weeks 48-53: see lineartv.adwindows)."""
+    rows = present(dbquery("SELECT id, segments, category, sourcepath FROM content WHERE type = %s",
                            ("commercial",)), "commercial")
+    week = _ADSEASON["week"]
+    if week is None or not _ADSEASON["windows"]:
+        return rows
+    keep = [r for r in rows if inwindow(r[2], week, _ADSEASON["windows"])]
+    if _ADSEASON["held"] is None:
+        _ADSEASON["held"] = len(rows) - len(keep)
+        if _ADSEASON["held"]:
+            cats = ", ".join(f"{c} (weeks {_weeks(w)})" for c, w in sorted(_ADSEASON["windows"].items())
+                             if week not in w)
+            print(f"buildday: {_ADSEASON['held']} commercial{'s' if _ADSEASON['held'] != 1 else ''} "
+                  f"out of season in week {week}, not used: {cats}")
+    return keep
+
+
+def _weeks(weeks):
+    """{48, 49, ..., 53} -> '48-53' (for messages)."""
+    ws, out, i = sorted(weeks), [], 0
+    while i < len(ws):
+        j = i
+        while j + 1 < len(ws) and ws[j + 1] == ws[j] + 1:
+            j += 1
+        out.append(str(ws[i]) if i == j else f"{ws[i]}-{ws[j]}")
+        i = j + 1
+    return ",".join(out)
 
 
 def contentadcats(contentid):
@@ -1079,6 +1108,12 @@ def buildday(channel, date):
     to within a frame. Writes chNNN/<day>.ts. Returns True on success.
     """
     _ALANG.clear()                       # audio choices are read fresh for each build
+    try:
+        windows = adwindows()
+    except (Exception, SystemExit) as ex:  # e.g. MariaDB without the adwindows table yet
+        print(f"buildday: WARNING: seasonal ad categories not read ({ex}); every commercial can air")
+        windows = {}
+    _ADSEASON.update(week=date.isocalendar()[1], windows=windows, held=None)
     _LOUD.clear()
     _STREAMS.clear()
     week = date.isocalendar()[1]

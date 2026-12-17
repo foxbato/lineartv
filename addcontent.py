@@ -21,7 +21,8 @@ import unicodedata
 from guessit import guessit
 
 from lineartv import (dbquery, dbexec, getmaxid, gettime, get_files_pathlib, getlen, tstofloat, hascat,
-                      catset, catlist, adtags, dashvalues, audiopref, describeaudio)
+                      catset, catlist, adtags, dashvalues, audiopref, describeaudio,
+                      setadwindow, tidyweeks)
 import adsplit
 
 
@@ -852,6 +853,28 @@ def setgainadj(contentid, value):
         raise SystemExit("an adjustment is between -20 and 20 dB")
     dbexec("UPDATE content SET gainadj = %s WHERE id = %s", (g, contentid))
     print(f"#{contentid}: {'no adjustment' if g is None else f'{g:+.1f} dB on top of the normalizing'} (from the next build)")
+
+
+def adwindow(category=None, weeks=None):
+    """Seasonal ad categories: list them, or set / clear one's weeks."""
+    if category is None:
+        wins = dbquery("SELECT category, weeks FROM adwindows ORDER BY category")
+        if not wins:
+            print("No seasonal ad categories: every commercial can air all year.\n"
+                  "Set one with e.g.: addcontent.py adwindow xmas 48-53")
+        for cat, w in wins:
+            n = sum(1 for (c,) in dbquery("SELECT category FROM content WHERE type = 'commercial'")
+                    if cat in catset(c))
+            print(f"{cat:16} weeks {w:12} ({n} commercial{'s' if n != 1 else ''})")
+        return
+    try:
+        cat = setadwindow(category, weeks)
+    except ValueError as ex:
+        raise SystemExit(str(ex))
+    if weeks and str(weeks).strip().lower() not in ("none", "all", "-"):
+        print(f"{cat}: its commercials only air in weeks {tidyweeks(weeks)} (from the next build)")
+    else:
+        print(f"{cat}: its commercials air all year again (from the next build)")
 
 
 def setcutwide(showid, on):
@@ -1750,6 +1773,11 @@ def main(argv):
     p.add_argument("id", type=int, metavar="CONTENTID")
     p.add_argument("db", help="dB, e.g. -3 or 2.5; 0 for none")
 
+    p = sub.add_parser("adwindow", help="seasonal ad categories: when a category's commercials may air")
+    p.add_argument("category", nargs="?", help="an ad category (no category: list them)")
+    p.add_argument("weeks", nargs="?", help="ISO weeks, e.g. 48-53, 50-2 (across New Year) or 1,14-16; "
+                                            "none: all year again")
+
     p = sub.add_parser("blacklevel", help="set how easily autogen counts a frame as black, for one show")
     p.add_argument("showid", type=int)
     p.add_argument("level", help="1-5 or strictest/strict/normal/loose/loosest, or default (normal); "
@@ -1900,6 +1928,10 @@ def main(argv):
         setblacklevel(a.showid, a.level)
     elif a.cmd == "audio":
         setaudio(a.show, a.id, a.choice)
+    elif a.cmd == "adwindow":
+        if a.category and not a.weeks:
+            raise SystemExit("give the weeks too, e.g. adwindow xmas 48-53 (or none to clear it)")
+        adwindow(a.category, a.weeks)
     elif a.cmd == "loudness":
         measureloudness(a.show, a.id, a.type, a.redo)
     elif a.cmd == "gain":

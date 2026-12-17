@@ -186,6 +186,41 @@ def moviecats():
                  "AND category IS NOT NULL AND category <> ''")
 
 
+def seasonpanel():
+    """Seasonal ad categories: when each category's commercials may air."""
+    try:
+        wins = {c.lower(): wk for c, wk in db("SELECT category, weeks FROM adwindows")}
+    except (Exception, SystemExit):
+        return ('<h2>Seasonal categories</h2><div class="panel"><p class="warn">Not available: the database has no '
+                'adwindows table yet (MariaDB: run the new lines of schema-changes.sql).</p></div>')
+    counts = {}
+    for (c,) in db("SELECT category FROM content WHERE type = 'commercial'"):
+        for cat in L.catset(c):
+            counts[cat] = counts.get(cat, 0) + 1
+    week = datetime.now().isocalendar()[1]
+    rows = ""
+    for i, cat in enumerate(sorted(set(counts) | set(wins))):
+        wk = wins.get(cat, "")
+        state = ""
+        if wk:
+            try:
+                on = week in L.parseweeks(wk)
+                state = '<span class="tag good">airing this week</span>' if on else '<span class="tag">off this week</span>'
+            except ValueError:
+                state = '<span class="tag bad">weeks not understood</span>'
+        rows += (f'<tr><td>{e(cat)}<input type="hidden" name="cat{i}" value="{e(cat)}"></td>'
+                 f'<td class="num dim">{counts.get(cat, 0)}</td>'
+                 f'<td><input name="weeks{i}" class="s" value="{e(wk)}" placeholder="all year"></td><td>{state}</td></tr>')
+    return f"""<h2>Seasonal categories</h2><div class="panel"><form method="post" action="/fillers/commercial/seasons">
+<p class="dim small">Commercials in a category with weeks set only air in those weeks of the year, e.g. <b>48-53</b> for
+Christmas ads, <b>50-2</b> across New Year, <b>1,14-16</b> for several. A commercial in several categories airs only
+when all of its seasonal ones are in season. It&#39;s week {week} now. Takes effect from the next day file built.</p>
+<table><tr><th>category</th><th class="num">commercials</th><th>weeks</th><th></th></tr>{rows}
+<tr><td><input name="newcat" class="s" placeholder="another category"></td><td></td>
+<td><input name="newweeks" class="s" placeholder="e.g. 48-53"></td><td></td></tr></table>
+<button class="go">Save</button></form></div>"""
+
+
 def fillercats():
     """Every category any commercial is in."""
     return _cats("SELECT DISTINCT category FROM content WHERE type = 'commercial' "
@@ -1278,6 +1313,34 @@ def post_movie_add(r):
     back("/movies", ok, out)
 
 
+def post_seasons(r):
+    pairs = []
+    i = 0
+    while r.has(f"cat{i}"):
+        pairs.append((r.f(f"cat{i}"), r.f(f"weeks{i}").strip()))
+        i += 1
+    if r.f("newcat").strip():
+        if not r.f("newweeks").strip():
+            back("/fillers/commercial", False, "Give the new category's weeks too, e.g. 48-53.")
+        pairs.append((r.f("newcat"), r.f("newweeks").strip()))
+    errors, changed = [], 0
+    with LOCK:
+        have = {c.lower(): wk for c, wk in db("SELECT category, weeks FROM adwindows")}
+        for cat, wk in pairs:
+            key = cat.strip().lower().lstrip("-!")
+            if (have.get(key) or "") == L.tidyweeks(wk):
+                continue
+            try:
+                L.setadwindow(cat, wk or None)
+                changed += 1
+            except ValueError as ex:
+                errors.append(f"{cat}: {ex}")
+    if errors:
+        back("/fillers/commercial", False, "; ".join(errors) + (f" ({changed} other change(s) saved)" if changed else ""))
+    back("/fillers/commercial", True, f"{changed} seasonal categor{'ies' if changed != 1 else 'y'} saved; "
+                                      "from the next day file built." if changed else "Nothing changed.")
+
+
 def page_fillers(r, kind):
     if kind not in KINDS:
         raise NotFound()
@@ -1327,7 +1390,7 @@ def page_fillers(r, kind):
 {'<p class="dim small">Give a clip to a show on the show&#39;s page; an episode or movie can use another one (or none) on its own page. Set the segments to the part of the file to play, e.g. the opening of episode 1.</p>' if kind in ('op', 'ed') else ''}
 <div class="panel"><table><tr><th></th><th class="num">id</th><th>title / file</th><th class="num">length</th><th>category</th><th>notes</th>{'<th>used by</th>' if kind in ('op', 'ed') else ''}</tr>
 {t or '<tr><td colspan=6 class=dim>none</td></tr>'}</table></div>
-{adcatpanel() if kind == 'commercial' else ''}
+{adcatpanel() if kind == 'commercial' else ''}{seasonpanel() if kind == 'commercial' else ''}
 <h2>Add one</h2><div class="panel"><form method="post" action="/fillers/{kind}/add" class="row">
 <label>File<input name="file" class="l" value="{e(pick)}" required></label>
 <a class="btn" href="/browse?back={q('/fillers/' + kind)}&dir={q(os.path.dirname(pick) if pick else '')}">Browse…</a>
@@ -3474,6 +3537,7 @@ ROUTES = [
     ("GET", r"/movies", page_movies), ("POST", r"/movies/add", post_movie_add),
     ("GET", r"/fillers/(\w+)", page_fillers), ("POST", r"/fillers/(\w+)/add", post_filler_add),
     ("POST", r"/fillers/(\w+)/category", post_filler_category),
+    ("POST", r"/fillers/commercial/seasons", post_seasons),
     ("POST", r"/infomercials/bulk", post_infobulk),
     ("GET", r"/item/(\d+)", page_item), ("POST", r"/item/(\d+)/(edit|autocrop|remove|nudge|split|autogen)", post_item),
     ("GET", r"/splitcoms", page_splitcoms), ("POST", r"/splitcoms", post_splitcoms),

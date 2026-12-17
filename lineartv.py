@@ -154,6 +154,11 @@ SQLITE_COLUMNS["content"] += [("loudness", "TEXT"), ("gainadj", "REAL")]
 SQLITE_COLUMNS["channels"].append(("loudtarget", "TEXT"))
 
 
+# when an ad category may air: category -> ISO weeks ("48-53"); none = all year
+SQLITE_TABLES["adwindows"] = ("CREATE TABLE adwindows (category TEXT COLLATE NOCASE NOT NULL PRIMARY KEY, "
+                              "weeks TEXT NOT NULL)")
+
+
 def sqliteupgrade(conn):
     """Add any table or column this version of the suite needs. Returns what it added."""
     added = []
@@ -433,6 +438,65 @@ def audiopref(value):
     if not code:
         raise ValueError(f"audio: {v!r} isn't a language (e.g. eng, English, ja) or a track like #2")
     return code
+
+
+def parseweeks(text):
+    """ISO weeks from '48-53', '50-2' (across New Year), '1,14-16': a set of
+    1-53. ValueError for anything else."""
+    weeks = set()
+    for part in re.split(r"[,\s]+", (text or "").strip()):
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d{1,2})(?:-(\d{1,2}))?", part)
+        if not m:
+            raise ValueError(f"weeks: {part!r} isn't a week (1-53) or a range like 48-53")
+        a, b = int(m.group(1)), int(m.group(2) or m.group(1))
+        if not (1 <= a <= 53 and 1 <= b <= 53):
+            raise ValueError(f"weeks: {part!r}: weeks are 1 to 53")
+        weeks |= set(range(a, b + 1)) if a <= b else set(range(a, 54)) | set(range(1, b + 1))
+    if not weeks:
+        raise ValueError("weeks: give at least one week, e.g. 48-53")
+    return weeks
+
+
+def tidyweeks(text):
+    """'48-53, 1' as written, tidied: '48-53,1'."""
+    return ",".join(p for p in re.split(r"[,\s]+", (text or "").strip()) if p)
+
+
+def adwindows():
+    """{category: set of ISO weeks} for the categories that only air part of the year."""
+    out = {}
+    for cat, weeks in dbquery("SELECT category, weeks FROM adwindows"):
+        try:
+            out[(cat or "").strip().lower()] = parseweeks(weeks)
+        except ValueError:
+            continue
+    return out
+
+
+def setadwindow(category, weeks):
+    """Set (or with weeks None/'' clear) when an ad category may air."""
+    cat = (category or "").strip().lower().lstrip("-!")
+    if not cat:
+        raise ValueError("give a category")
+    keep = bool(weeks) and str(weeks).strip().lower() not in ("none", "all", "-")
+    if keep:
+        parseweeks(weeks)                  # check first: bad weeks leave the old ones alone
+    dbexec("DELETE FROM adwindows WHERE category = %s", (cat,))
+    if keep:
+        dbexec("INSERT INTO adwindows (category, weeks) VALUES (%s, %s)", (cat, tidyweeks(weeks)))
+    return cat
+
+
+def inwindow(categories, week, windows):
+    """May an ad with these categories air in this ISO week? (Every category
+    of it that has a window must include the week.)"""
+    for cat in catset(categories):
+        w = windows.get(cat)
+        if w is not None and week not in w:
+            return False
+    return True
 
 
 LOUD_TARGET = -24.0          # LUFS: ATSC A/85, US broadcast loudness
