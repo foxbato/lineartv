@@ -177,32 +177,67 @@ def planads(duration, cands, tape=False):
     return pieces
 
 
-def tapefilter(pieces, minrun=TAPE_MIN_RUN):
-    """Whole-tape mode: a commercial break is a run of ads between programme
-    stretches, nearly always two or more in a row. Every ad-length piece in a
-    run with fewer than minrun standard-length pieces (a scene that happened
-    to fade out twice 30 s apart) is flagged LONE and not added. Returns the
-    number of breaks kept."""
+def _runs(pieces):
+    """The runs of ad-sized pieces between programme stretches, as lists of
+    indexes into pieces."""
     runs, cur = [], []
-    for p in pieces:
+    for i, p in enumerate(pieces):
         if p["flag"] == "programme":
             if cur:
                 runs.append(cur)
             cur = []
         else:
-            cur.append(p)
+            cur.append(i)
     if cur:
         runs.append(cur)
-    kept = 0
-    for run in runs:
-        ads = sum(1 for p in run if not p["flag"])
-        if ads >= minrun:
-            kept += 1
+    return runs
+
+
+def _clean(pieces, run):
+    """Every cut in and around the run is black and silent at once, the way
+    stations joined spots (a scene fading out keeps its sound)."""
+    real = [pieces[i] for i in run if pieces[i]["flag"] != "too short"]
+    return bool(real) and all(p["cut_in"] in ("black+silence", "start") and p["cut_out"] in ("black+silence", "end")
+                              for p in real)
+
+
+def tapefilter(pieces, minrun=TAPE_MIN_RUN):
+    """Whole-tape mode: a commercial break is a run of ads between programme
+    stretches. A run counts as a break when it has minrun standard-length
+    pieces or more, or when every cut in and around it is black and silent
+    (a break whose inner boundary was missed: two 30s read as one 60). Any
+    other run is a scene that happened to fade out twice: its pieces are
+    flagged LONE and not added (rescue() takes a run back when one of its
+    pieces turns out to be a known ad). Returns the number of breaks."""
+    for run in _runs(pieces):
+        ads = sum(1 for i in run if not pieces[i]["flag"])
+        if ads >= minrun or _clean(pieces, run):
             continue
-        for p in run:
-            if p["flag"] != "too short":
-                p["flag"] = LONE
-    return kept
+        for i in run:
+            if pieces[i]["flag"] != "too short":
+                pieces[i]["flag"] = LONE
+    return countbreaks(pieces)
+
+
+def countbreaks(pieces):
+    """Runs with anything in them that isn't LONE."""
+    return sum(1 for run in _runs(pieces)
+               if any(pieces[i]["flag"] not in (LONE, "too short") for i in run))
+
+
+def rescue(pieces, index):
+    """Piece `index` is a known ad (its fingerprint matched one): its run was a
+    break after all. Its LONE pieces get back the flag their length gives
+    them (None for a standard length). Returns how many changed."""
+    changed = 0
+    for run in _runs(pieces):
+        if index in run:
+            for i in run:
+                p = pieces[i]
+                if p["flag"] == LONE:
+                    p["flag"] = None if p.get("std") else "not a standard length"
+                    changed += 1
+    return changed
 
 
 # ---------------------------------------------------------------------------

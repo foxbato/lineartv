@@ -1306,20 +1306,31 @@ def splitcoms(path, category=None, dryrun=False, include_flagged=False, sheet="a
             print(f"note: {missing} commercials in the library have no fingerprint yet and can't be "
                   "matched (run: addcontent.py fingerprint)")
         here = adsplit.FPIndex()
+        rescued = 0
         for k, p in enumerate(pieces, 1):
-            if p["flag"] in ("too short", "programme", adsplit.LONE):
+            if p["flag"] in ("too short", "programme"):
                 continue                  # never added, so no need to fingerprint
             fp = adsplit.fingerprint(path, p["start"], p["length"])
             p["fp"] = fp
+            # a "lone" piece that turns out to be a known ad was in a break after all
+            lone = p["flag"] == adsplit.LONE
             key, ber = library.match(fp, p["length"])
             if key:
                 p["dupe"] = f"already in library (#{key})"
+                if tape:
+                    rescued += adsplit.rescue(pieces, k - 1)
                 continue
             key, ber = here.match(fp, p["length"])
             if key:
                 p["dupe"] = f"repeat of #{key}"
+                if tape and (lone or pieces[key - 1]["flag"] == adsplit.LONE):
+                    rescued += adsplit.rescue(pieces, k - 1) + adsplit.rescue(pieces, key - 1)
                 continue
             here.add(k, fp, p["length"])
+        if rescued:
+            breaks = adsplit.countbreaks(pieces)
+            print(f"{rescued} piece{'s' if rescued != 1 else ''} that looked like scenes inside a programme "
+                  "matched known ads: their breaks are counted after all")
 
     print(f"\n{'#':>4}  {'start':>10}  {'length':>6}  notes")
     for k, p in enumerate(pieces, 1):
