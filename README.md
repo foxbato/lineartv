@@ -37,7 +37,7 @@ Run your own retro cable TV channels from a video library: shows, movies, commer
 - Linux, Python 3.11 or newer
 - ffmpeg and ffprobe (an NVIDIA GPU with `h264_nvenc` is used if present; set `VIDEO_ENCODER = "libx264"` in `playout.py` otherwise)
 - Python packages: `guessit`, `pymediainfo` (and `mysql-connector-python` only for MariaDB)
-- For the clients: a Raspberry Pi with composite output; `pi/setup.sh` is made for a Pi 4B or 3B+
+- For the clients: a Raspberry Pi with composite output: a Pi 2B, 3B/3B+, 4B or Zero 2 W
 
 ## Setting up the server
 

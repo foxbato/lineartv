@@ -5,8 +5,11 @@
 #   e.g. sudo ./setup.sh 3 10.0.10.5     -> plays http://10.0.10.5:8003/
 #
 # Run it from the folder holding tvchannel.sh, tvchannel.service and
-# tvchannel.conf. Made for a Pi 4B or 3B+ (composite + audio on the AV jack,
-# wired Ethernet). Re-running it is safe; it only changes what isn't set yet.
+# tvchannel.conf. Made for a Pi 2B, 3B/3B+, 4B or Zero 2 W (composite + audio
+# on the AV jack, or the Zero's TV pad; wired Ethernet or Wi-Fi). A Pi 2 runs
+# the 32-bit Raspberry Pi OS; on a slower Pi, HWDEC=v4l2m2m in tvchannel.conf
+# saves copying every frame. Re-running it is safe; it only changes what isn't
+# set yet.
 #
 # --readonly turns on the overlay filesystem (root becomes read-only, changes
 # vanish at reboot), so pulling the power can't corrupt the SD card. Do it
