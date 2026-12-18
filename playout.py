@@ -586,19 +586,53 @@ LOUD_MEASURE_SECS = 3600   # longest a measurement may take
 _LOUD = {}
 
 
-def loudfileid(path):
-    """What identifies a file's version for its stored loudness: size and date."""
+def loudparts(segments):
+    """[(start, end)] of the parts an item plays, from its segments; [] for
+    the whole file (no segments, 'autogen', or ones that can't be read)."""
+    s = (segments or "").strip()
+    if not s or s.lower() == "autogen":
+        return []
+    parts = []
+    for seg in s.split(";"):
+        seg = seg.strip().replace(" ", "")
+        if not seg:
+            continue
+        try:
+            a, b = seg.split("-")
+            a, b = tstofloat(a), tstofloat(b)
+        except ValueError:
+            return []
+        if b > a:
+            parts.append((a, b))
+    return parts
+
+
+def loudfileid(path, segments=None):
+    """What a stored loudness belongs to: the file's size and date, and the
+    parts of it that play (a commercial cut from a long tape is just its own
+    30 seconds; new segments mean measuring again)."""
     st = os.stat(path)
-    return f"{st.st_size}:{int(st.st_mtime)}"
+    parts = loudparts(segments)
+    return f"{st.st_size}:{int(st.st_mtime)}" + (f"|{';'.join(f'{a:.3f}-{b:.3f}' for a, b in parts)}" if parts else "")
 
 
-def measureloudness(path, track, channels):
+def measureloudness(path, track, channels, parts=None):
     """(integrated loudness in LUFS, true peak in dBTP) of one audio track as
-    it airs, or (None, None) if it can't be measured."""
+    it airs, or (None, None) if it can't be measured. parts: [(start, end)]
+    to measure just those, joined as they play; none: the whole file."""
     upmix = "pan=stereo|c0=c0|c1=c0," if channels == 1 else ""
-    cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-i", path, "-map", f"0:a:{track}", "-vn", "-sn", "-dn",
-           "-af", f"{upmix}aresample=48000,aformat=channel_layouts=stereo,ebur128=peak=true:framelog=verbose",
-           "-f", "null", "-"]
+    prep = f"{upmix}aresample=48000,aformat=channel_layouts=stereo"
+    meter = "ebur128=peak=true:framelog=verbose"
+    if parts:
+        cmd = ["ffmpeg", "-hide_banner", "-nostdin"]
+        for a, b in parts:
+            cmd += ["-ss", f"{a:.3f}", "-t", f"{b - a:.3f}", "-i", path]
+        graph = "".join(f"[{i}:a:{track}]{prep}[p{i}];" for i in range(len(parts)))
+        graph += "".join(f"[p{i}]" for i in range(len(parts))) + f"concat=n={len(parts)}:v=0:a=1,{meter}[out]"
+        cmd += ["-filter_complex", graph, "-map", "[out]", "-f", "null", "-"]
+    else:
+        cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-i", path, "-map", f"0:a:{track}", "-vn", "-sn", "-dn",
+               "-af", f"{prep},{meter}", "-f", "null", "-"]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=LOUD_MEASURE_SECS)
     except subprocess.TimeoutExpired:
@@ -615,12 +649,13 @@ def loudnessof(contentid, path, track, channels, redo=False):
     content.loudness (again if the file changes, or with redo)."""
     if contentid is None or track is None:
         return None, None
-    fid = loudfileid(path)
+    row = dbquery("SELECT loudness, segments FROM content WHERE id = %s", (contentid,))
+    segments = row[0][1] if row else None
+    fid = loudfileid(path, segments)
     key = (contentid, fid, track)
     if key in _LOUD and not redo:
         return _LOUD[key]
     stored = {}
-    row = dbquery("SELECT loudness FROM content WHERE id = %s", (contentid,))
     try:
         stored = json.loads(row[0][0]) if row and row[0][0] else {}
     except ValueError:
@@ -630,13 +665,13 @@ def loudnessof(contentid, path, track, channels, redo=False):
     got = stored.setdefault("tracks", {}).get(str(track))
     if got is None or redo:
         began = time.time()
-        got = list(measureloudness(path, track, channels))
+        got = list(measureloudness(path, track, channels, loudparts(segments)))
         if got[0] is not None or got[1] is not None:
             stored["tracks"][str(track)] = got
             dbexec("UPDATE content SET loudness = %s WHERE id = %s", (json.dumps(stored), contentid))
         took = time.time() - began
         if took > 30:
-            print(f"loudness: measuring {os.path.basename(path)} took {took:.0f}s (once per file)")
+            print(f"loudness: measuring {os.path.basename(path)} took {took:.0f}s (once per item)")
     _LOUD[key] = (got[0], got[1])
     return _LOUD[key]
 

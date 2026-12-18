@@ -800,7 +800,7 @@ def measureloudness(showid=None, contentid=None, ctype=None, redo=False):
     a lot of files isn't slowed down by it."""
     import json
     import playout as P
-    q = "SELECT id, sourcepath, title, type, loudness FROM content WHERE sourcepath IS NOT NULL"
+    q = "SELECT id, sourcepath, title, type, loudness, segments FROM content WHERE sourcepath IS NOT NULL"
     args = []
     if contentid is not None:
         q += " AND id = %s"
@@ -813,7 +813,7 @@ def measureloudness(showid=None, contentid=None, ctype=None, redo=False):
         args.append(ctype)
     rows = dbquery(q + " ORDER BY type, showid, seasonid, episodeid, id", tuple(args))
     done = skipped = failed = 0
-    for cid, path, title, t, stored in rows:
+    for cid, path, title, t, stored, segments in rows:
         name = title or os.path.basename(path or "")
         if not path or not os.path.isfile(path):
             print(f"#{cid} {name}: file missing, skipped")
@@ -827,7 +827,7 @@ def measureloudness(showid=None, contentid=None, ctype=None, redo=False):
             have = json.loads(stored) if stored else {}
         except ValueError:
             have = {}
-        if not redo and have.get("file") == P.loudfileid(path) and str(track) in have.get("tracks", {}):
+        if not redo and have.get("file") == P.loudfileid(path, segments) and str(track) in have.get("tracks", {}):
             skipped += 1
             continue
         lufs, peak = P.loudnessof(cid, path, track, ch, redo=True)
