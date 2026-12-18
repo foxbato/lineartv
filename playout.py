@@ -349,32 +349,63 @@ def insertcom(segtable, tags=None, tally=None, slotid=None):
 _SCAN = {}
 
 
+# Inverse telecine, for film and animation put on interlaced video by 3:2
+# pulldown (most NTSC DVDs of film-based shows): the DVD's pulldown flags are
+# applied (repeatfields), the original film frames are put back together from
+# the fields (fieldmatch; the odd leftover combed frame deinterlaced), the
+# repeated ones dropped (decimate): 23.976 clean frames, spread over 59.94 by
+# fps like broadcast film. Deinterlacing such material leaves combing.
+IVTC = ['repeatfields', 'fieldmatch=order=auto:combmatch=full', 'yadif=deint=interlaced', 'decimate']
+FILM_REPEATS = 0.15     # share of frames with a repeated field that means 3:2 pulldown (it's about 0.4)
+
+
 def getscan(sourcepath):
-    """Return 'i' for interlaced, 'p' for progressive. The file's own field-order
-    flag if it has one, else ffmpeg's idet on 300 frames from 20% of the way in
-    (the opening is often black or a still title card, which reads as
-    progressive). Remembered per file for the build."""
+    """'i' interlaced video, 'film' film/animation on video by 3:2 pulldown
+    (inverse telecine), or 'p' progressive. ffmpeg's idet on 600 frames from
+    20% of the way in (the opening is often black or a still title card),
+    after applying any pulldown flags: pulldown repeats a field in about 2
+    frames of 5; true interlaced video doesn't. Remembered per file."""
     if sourcepath in _SCAN:
         return _SCAN[sourcepath]
-    flag = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',
-                           'stream=field_order', '-of', 'csv=p=0', str(sourcepath)],
-                          capture_output=True, text=True).stdout
-    flag = next((l.strip().strip(",") for l in flag.splitlines() if l.strip().strip(",")), "")   # TS lists it twice
-    if flag in ("tt", "bb", "tb", "bt"):
-        _SCAN[sourcepath] = "i"
-        return "i"
     at = 0.2 * (gettime(sourcepath) or 0)
-    cmd = ['ffmpeg', '-nostdin', '-ss', f"{at:.1f}", '-i', sourcepath, "-filter:v", "idet", "-frames:v", "300",
-           "-an", '-f', "null", "-"]
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    m = re.search(r'Multi frame detection:\s*TFF:\s*(\d+)\s+BFF:\s*(\d+)\s+Progressive:\s*(\d+)',
-                  result.stderr)
+
+    def idet(filters):
+        result = subprocess.run(['ffmpeg', '-nostdin', '-ss', f"{at:.1f}", '-i', sourcepath, "-filter:v", filters,
+                                 "-frames:v", "600", "-an", '-f', "null", "-"], capture_output=True, text=True)
+        # ffmpeg can print the summary more than once (a first, empty one when the
+        # filters are set up again): the one that counted the most frames is it
+        counts = [tuple(int(x) for x in g) for g in re.findall(
+            r'Multi frame detection:\s*TFF:\s*(\d+)\s+BFF:\s*(\d+)\s+Progressive:\s*(\d+)\s+'
+            r'Undetermined:\s*(\d+)', result.stderr)]
+        repeated = [tuple(int(x) for x in g) for g in re.findall(
+            r'Repeated Fields:\s*Neither:\s*(\d+)\s+Top:\s*(\d+)\s+Bottom:\s*(\d+)', result.stderr)]
+        return (max(counts, key=sum) if counts and max(map(sum, counts)) > 0 else None,
+                max(repeated, key=sum) if repeated and max(map(sum, repeated)) > 0 else None)
+
+    # interlaced or progressive: the frames as they are. Repeated fields: with
+    # the DVD's pulldown flags applied (repeatfields), which is what shows soft
+    # pulldown, but which also weaves progressive frames into combed-looking ones.
+    m, _ = idet("idet")
+    _, rep = idet("repeatfields,idet")
     if not m:
-        print("getscan: no idet result for", sourcepath, "- assuming progressive")
-        return "p"
-    tff, bff, prog = (int(x) for x in m.groups())
-    _SCAN[sourcepath] = "i" if (tff + bff) > prog else "p"
-    return _SCAN[sourcepath]
+        flag = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+                               'stream=field_order', '-of', 'csv=p=0', str(sourcepath)],
+                              capture_output=True, text=True).stdout
+        scan = "i" if any(f.strip(",") in ("tt", "bb", "tb", "bt") for f in flag.split()) else "p"
+        print(f"getscan: no idet result for {sourcepath}; going by its flag: {scan}")
+        _SCAN[sourcepath] = scan
+        return scan
+    tff, bff, prog, und = m
+    frames = max(1, tff + bff + prog + und)
+    repeats = (rep[1] + rep[2]) / max(1, sum(rep)) if rep else 0.0
+    if repeats >= FILM_REPEATS:
+        scan = "film"
+    elif tff + bff > prog:
+        scan = "i"
+    else:
+        scan = "p"
+    _SCAN[sourcepath] = scan
+    return scan
 
 
 _DECODER = {}
@@ -479,7 +510,8 @@ def buildfilters(inputfile, cropw, croph, cropx, cropy=0, wide=WIDE_DEFAULT):
     # crop: the picture area cropw x croph, starting cropx from the left and
     # cropy from the top (see addcontent.py autocrop). No crop if cropw is 0.
     # A picture wider than 4:3 is letterboxed, centre cut or squeezed (wide).
-    deint = ['bwdif=mode=1'] if getscan(inputfile) == 'i' else []
+    scan = getscan(inputfile)
+    deint = IVTC if scan == "film" else ['bwdif=mode=1'] if scan == "i" else []
     geom = videogeometry(inputfile)
     crop = (cropw, croph, cropx, cropy) if cropw and cropw > 0 else None
     if geom:
