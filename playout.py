@@ -361,12 +361,18 @@ FILM_REPEATS = 0.15     # share of frames with a repeated field that means 3:2 p
 
 def getscan(sourcepath):
     """'i' interlaced video, 'film' film/animation on video by 3:2 pulldown
-    (inverse telecine), or 'p' progressive. ffmpeg's idet on 600 frames from
-    20% of the way in (the opening is often black or a still title card),
-    after applying any pulldown flags: pulldown repeats a field in about 2
-    frames of 5; true interlaced video doesn't. Remembered per file."""
+    (inverse telecine), or 'p' progressive. A file flagged interlaced (VHS
+    captures, DVDs) is interlaced unless it turns out to be pulldown; one
+    without the flag goes by ffmpeg's idet. Both look at 600 frames from 20%
+    of the way in (the opening is often black or a still title card); with
+    the pulldown flags applied, pulldown repeats a field in about 2 frames of
+    5, true interlaced video doesn't. Remembered per file."""
     if sourcepath in _SCAN:
         return _SCAN[sourcepath]
+    flag = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+                           'stream=field_order', '-of', 'csv=p=0', str(sourcepath)],
+                          capture_output=True, text=True).stdout
+    flagged = any(f.strip(",") in ("tt", "bb", "tb", "bt") for f in flag.split())   # TS lists it twice
     at = 0.2 * (gettime(sourcepath) or 0)
 
     def idet(filters):
@@ -385,25 +391,20 @@ def getscan(sourcepath):
     # interlaced or progressive: the frames as they are. Repeated fields: with
     # the DVD's pulldown flags applied (repeatfields), which is what shows soft
     # pulldown, but which also weaves progressive frames into combed-looking ones.
-    m, _ = idet("idet")
     _, rep = idet("repeatfields,idet")
-    if not m:
-        flag = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',
-                               'stream=field_order', '-of', 'csv=p=0', str(sourcepath)],
-                              capture_output=True, text=True).stdout
-        scan = "i" if any(f.strip(",") in ("tt", "bb", "tb", "bt") for f in flag.split()) else "p"
-        print(f"getscan: no idet result for {sourcepath}; going by its flag: {scan}")
-        _SCAN[sourcepath] = scan
-        return scan
-    tff, bff, prog, und = m
-    frames = max(1, tff + bff + prog + und)
     repeats = (rep[1] + rep[2]) / max(1, sum(rep)) if rep else 0.0
     if repeats >= FILM_REPEATS:
         scan = "film"
-    elif tff + bff > prog:
+    elif flagged:
         scan = "i"
     else:
-        scan = "p"
+        m, _ = idet("idet")
+        if not m:
+            print(f"getscan: no idet result for {sourcepath}; taking it as progressive")
+            scan = "p"
+        else:
+            tff, bff, prog, und = m
+            scan = "i" if tff + bff > prog else "p"
     _SCAN[sourcepath] = scan
     return scan
 
