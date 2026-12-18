@@ -448,8 +448,11 @@ def buildfilters(inputfile, cropw, croph, cropx, cropy=0, wide=WIDE_DEFAULT):
         fit = widefilters(geom, crop, wide, 720, 480)
     else:
         fit = ([f"crop={cropw}:{croph}:{cropx}:{cropy}"] if crop else []) + ['scale=w=720:h=480']
+    # SD colour: BT.709 (HD) and full-range sources converted to BT.601 studio range
+    sd = ['scale=in_color_matrix=auto:out_color_matrix=bt601:in_range=auto:out_range=tv',
+          'format=yuv420p', SD_COLOR]
     # setpts: video starts at exactly 0, like the audio, so clips join frame-exact
-    return deint + fit + ['format=yuv420p', 'fps=60000/1001', 'setpts=PTS-STARTPTS']
+    return deint + fit + sd + ['fps=60000/1001', 'setpts=PTS-STARTPTS']
 
 
 def logofilter(filters, logo, vtrack=0):
@@ -462,7 +465,7 @@ def logofilter(filters, logo, vtrack=0):
             f"fade=t=in:st={at:.3f}:d={fade:.3f}:alpha=1,"
             f"fade=t=out:st={at + secs - fade:.3f}:d={fade:.3f}:alpha=1[lg];"
             f"[base][lg]overlay=x={logo['x']}:y={logo['y']}:eof_action=pass:"
-            f"enable='between(t,{at:.3f},{at + secs:.3f})',format=yuv420p[v]")
+            f"enable='between(t,{at:.3f},{at + secs:.3f})',format=yuv420p,{SD_COLOR}[v]")
 
 
 _STREAMS = {}
@@ -675,6 +678,14 @@ VIDEO_ENC = {
                 '-g', '20', '-bf', '0', '-pix_fmt', 'yuv420p'],
 }
 
+# Every clip is SD NTSC colour (SMPTE 170M, as BT.601), whatever its source: HD
+# sources are converted from BT.709, and every clip carries the same tags, so
+# the clips in a day file match and players don't set the picture up again at
+# each join (mpv: "VO: [gpu] 720x480 => 720x540" mid-stream).
+SD_COLOR = "setparams=colorspace=smpte170m:color_primaries=smpte170m:color_trc=smpte170m:range=tv"
+SD_COLOR_TAGS = ['-colorspace', 'smpte170m', '-color_primaries', 'smpte170m', '-color_trc', 'smpte170m',
+                 '-color_range', 'tv']
+
 # Time limit for cutting one clip: MKPART_RATIO x its length, at least MKPART_MIN_SECS.
 MKPART_MIN_SECS = 180
 MKPART_RATIO = 3
@@ -731,7 +742,7 @@ def _mkpart(inputfile, outputfile, start, end, frames, samples, filters, track, 
     cmd += [
         '-frames:v', str(frames),
         '-af', f"{upmix}aresample=48000,apad,atrim=end_sample={samples},asetpts=PTS-STARTPTS",
-        *VIDEO_ENC[VIDEO_ENCODER],
+        *VIDEO_ENC[VIDEO_ENCODER], *SD_COLOR_TAGS,
         '-c:a', 's302m', '-ac', '2', '-strict', '-2',     # PCM: see mkstream
         '-aspect', ar, '-muxdelay', '0', '-muxpreload', '0',
         outputfile,
@@ -762,9 +773,9 @@ def mkblack(outputfile, length):
            '-f', 'lavfi', '-i', f'color=c=black:s=720x480:r=60000/1001:d={frames * FRAME + 1:.3f}',
            '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000',
            '-map', '0:v', '-map', '1:a',
-           '-vf', 'format=yuv420p,setpts=PTS-STARTPTS', '-frames:v', str(frames),
+           '-vf', f'format=yuv420p,{SD_COLOR},setpts=PTS-STARTPTS', '-frames:v', str(frames),
            '-af', f"atrim=end_sample={samples},asetpts=PTS-STARTPTS",
-           *VIDEO_ENC[VIDEO_ENCODER],
+           *VIDEO_ENC[VIDEO_ENCODER], *SD_COLOR_TAGS,
            '-c:a', 's302m', '-ac', '2', '-strict', '-2',
            '-aspect', ar, '-muxdelay', '0', '-muxpreload', '0', outputfile]
     os.makedirs(os.path.dirname(outputfile), exist_ok=True)
