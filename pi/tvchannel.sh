@@ -11,6 +11,7 @@ CHANNEL=1
 STREAM=""
 VOLUME_DB=0
 MONO=1
+AUDIO=jack
 DRM_MODE=""
 HWDEC="v4l2m2m-copy"
 BARS="$SHARE/colorbars.png"
@@ -19,6 +20,63 @@ if [ -f "$CONF" ]; then
     # strip Windows line endings in case the file was edited on a PC
     # shellcheck source=/dev/null
     . <(tr -d '\r' < "$CONF")
+fi
+
+# --- audio output -------------------------------------------------------------
+# AUDIO in tvchannel.conf: jack (the 3.5 mm jack, default), hdmi, usb (the
+# first USB sound card; usb2 the second), an ALSA card name (see --list-audio),
+# or a whole mpv device like alsa/plughw:CARD=Device,DEV=0.
+cardids() {           # "index id" for each sound card
+    sed -n 's/^ *\([0-9]\+\) \[\([^ ]*\) *\].*/\1 \2/p' /proc/asound/cards 2>/dev/null
+}
+listaudio() {
+    echo "Sound cards (use the name with AUDIO=, or jack / hdmi / usb):"
+    while read -r idx id; do
+        kind="internal"
+        [ -e "/proc/asound/card$idx/usbid" ] && kind="USB"
+        case "${id,,}" in *hdmi*) kind="HDMI" ;; headphones) kind="3.5 mm jack" ;; esac
+        printf '  %-14s %s\n' "$id" "$kind"
+    done < <(cardids)
+    echo "Now: AUDIO=${AUDIO:-jack}"
+}
+if [ "${1:-}" = "--list-audio" ]; then
+    listaudio
+    exit 0
+fi
+audiocard() {         # the ALSA card name for AUDIO, or nothing
+    local want="${AUDIO:-jack}" n=0 idx id
+    case "${want,,}" in
+        jack|analog|headphones|"") echo "Headphones"; return ;;
+        hdmi|hdmi0|hdmi1)
+            local k=0 nth=0; [ "${want,,}" = "hdmi1" ] && nth=1
+            while read -r idx id; do
+                case "${id,,}" in *hdmi*) [ "$k" -eq "$nth" ] && { echo "$id"; return; }; k=$((k + 1)) ;; esac
+            done < <(cardids)
+            return ;;
+        usb|usb[0-9])
+            local nth="${want#usb}"; nth="${nth:-1}"
+            while read -r idx id; do
+                if [ -e "/proc/asound/card$idx/usbid" ]; then
+                    n=$((n + 1)); [ "$n" -eq "$nth" ] && { echo "$id"; return; }
+                fi
+            done < <(cardids)
+            return ;;
+        *)    # a card by its name, if there is one
+            while read -r idx id; do
+                [ "${id,,}" = "${want,,}" ] && { echo "$id"; return; }
+            done < <(cardids)
+            return ;;
+    esac
+}
+if [[ "$AUDIO" == */* ]]; then
+    AUDIODEV="$AUDIO"; AUDIOCARD=""          # a whole mpv device given
+else
+    AUDIOCARD="$(audiocard)"
+    if [ -z "$AUDIOCARD" ]; then
+        echo "tvchannel: no sound card for AUDIO=$AUDIO; using the 3.5 mm jack ($(cardids | awk '{print $2}' | tr '\n' ' '))" >&2
+        AUDIOCARD="Headphones"
+    fi
+    AUDIODEV="alsa/plughw:CARD=${AUDIOCARD},DEV=0"
 fi
 # the channel the remote last left it on (tvremote.py), if any
 LAST=/var/lib/tvremote/channel
@@ -47,7 +105,12 @@ case "$STREAM" in
 esac
 
 # fixed analog level, so the RF modulator's audio deviation stays consistent
-amixer -q -c Headphones sset PCM "${VOLUME_DB}dB" unmute 2>/dev/null || true
+# (on whichever volume control the card has; HDMI has none)
+if [ -n "$AUDIOCARD" ]; then
+    for ctl in PCM Speaker Headphone Master; do
+        amixer -q -c "$AUDIOCARD" sset "$ctl" "${VOLUME_DB}dB" unmute 2>/dev/null && break
+    done
+fi
 
 MODEOPT=()
 [ -n "$DRM_MODE" ] && MODEOPT=(--drm-mode="$DRM_MODE")
@@ -65,7 +128,7 @@ exec mpv --no-config \
     --no-keepaspect \
     --video-sync=display-resample \
     --fs \
-    --ao=alsa --audio-device=alsa/plughw:CARD=Headphones,DEV=0 --audio-channels=stereo "${AUDIOOPT[@]}" \
+    --ao=alsa --audio-device="$AUDIODEV" --audio-channels=stereo "${AUDIOOPT[@]}" \
     --osd-level=0 --no-osc --no-input-default-bindings --input-terminal=no \
     --msg-level=all=warn "${NETOPT[@]}" \
     --idle=yes --image-display-duration=inf \

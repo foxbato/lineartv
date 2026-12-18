@@ -76,7 +76,7 @@ With a remote (or a keyboard, or a USB receiver like a FLIRC) the box changes ch
 
 - `--display=TYPE` shows the channel number on a 7-segment display, like a cable box: `tm1637` (any two GPIO pins, CLK on 23 and DIO on 24 by default, `--display=tm1637:CLK,DIO` for others), `ht16k33` (I2C) or `max7219` (SPI, 8 digits). The wiring for each is at the top of `setup.sh`.
 
-Settings are in `tvchannel.conf`.
+Settings are in `tvchannel.conf`, among them `AUDIO` for where the sound goes: `jack` (the 3.5 mm jack, the default), `hdmi`, `usb` for a USB sound card, or a card's name; `tvchannel.sh --list-audio` lists the cards.
 
 ## Command-line help
 

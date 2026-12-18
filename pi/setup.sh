@@ -105,7 +105,7 @@ case "$MODEL" in
         fi
         addline "enable_tvout=1"
         case "$MODEL" in
-            *"Pi 5"*) echo "setup: WARNING: a Pi 5 has no analog audio; you'll need a USB sound card and to change --audio-device in tvchannel.sh" ;;
+            *"Pi 5"*) echo "setup: WARNING: a Pi 5 has no analog audio: plug in a USB sound card and set AUDIO=usb in tvchannel.conf" ;;
         esac
         ;;
 esac
