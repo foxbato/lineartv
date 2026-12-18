@@ -437,6 +437,44 @@ def getfps(path):
 #   24 fps film: frames held for 3 fields, then 2 (3:2 pulldown, as aired)
 
 
+# HDR sources (HDR10 / PQ, HLG) are tone mapped to SDR, after scaling down so
+# it's cheap: linear light with HDR's reference ("paper") white, 203 nits, as
+# SDR white; BT.2020 -> BT.709 colours; the Mobius curve, which leaves
+# everything up to white as it is and only rolls off brighter highlights.
+TONEMAP = ['zscale=t=linear:npl=203', 'format=gbrpf32le', 'zscale=p=bt709',
+           'tonemap=tonemap=mobius:desat=0', 'zscale=t=bt709:m=bt709:r=tv', 'format=yuv420p']
+_HDR = {}
+_TONEMAP_OK = []
+
+
+def hdrkind(inputfile):
+    """'pq' (HDR10, Dolby Vision base), 'hlg', or None, from the video's tags."""
+    if inputfile not in _HDR:
+        out = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v', '-show_entries',
+                              'stream=color_transfer:stream_disposition=attached_pic', '-of', 'json',
+                              str(inputfile)], capture_output=True, text=True).stdout
+        try:
+            streams = [s for s in json.loads(out).get("streams", [])
+                       if not (s.get("disposition") or {}).get("attached_pic")]
+        except ValueError:
+            streams = []
+        trc = (streams[0].get("color_transfer") or "") if streams else ""
+        _HDR[inputfile] = {"smpte2084": "pq", "arib-std-b67": "hlg"}.get(trc)
+    return _HDR[inputfile]
+
+
+def tonemapping():
+    """Does this ffmpeg have the filters tone mapping needs (zscale: libzimg)?"""
+    if not _TONEMAP_OK:
+        out = subprocess.run(['ffmpeg', '-hide_banner', '-filters'], capture_output=True, text=True).stdout
+        ok = bool(re.search(r"\szscale\s", out) and re.search(r"\stonemap\s", out))
+        if not ok:
+            print("buildday: WARNING: this ffmpeg has no zscale/tonemap filters, so HDR sources "
+                  "are not tone mapped and will look washed out", flush=True)
+        _TONEMAP_OK.append(ok)
+    return _TONEMAP_OK[0]
+
+
 def buildfilters(inputfile, cropw, croph, cropx, cropy=0, wide=WIDE_DEFAULT):
     # crop: the picture area cropw x croph, starting cropx from the left and
     # cropy from the top (see addcontent.py autocrop). No crop if cropw is 0.
@@ -448,11 +486,13 @@ def buildfilters(inputfile, cropw, croph, cropx, cropy=0, wide=WIDE_DEFAULT):
         fit = widefilters(geom, crop, wide, 720, 480)
     else:
         fit = ([f"crop={cropw}:{croph}:{cropx}:{cropy}"] if crop else []) + ['scale=w=720:h=480']
+    # HDR: tone mapped to SDR (BT.709) first, at 720x480
+    tm = TONEMAP if hdrkind(inputfile) and tonemapping() else []
     # SD colour: BT.709 (HD) and full-range sources converted to BT.601 studio range
     sd = ['scale=in_color_matrix=auto:out_color_matrix=bt601:in_range=auto:out_range=tv',
           'format=yuv420p', SD_COLOR]
     # setpts: video starts at exactly 0, like the audio, so clips join frame-exact
-    return deint + fit + sd + ['fps=60000/1001', 'setpts=PTS-STARTPTS']
+    return deint + fit + tm + sd + ['fps=60000/1001', 'setpts=PTS-STARTPTS']
 
 
 def logofilter(filters, logo, vtrack=0):
