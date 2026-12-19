@@ -153,6 +153,7 @@ for _t in ("channels", "shows", "content"):          # audio language / track ch
 # adjustment in dB per item, and a target per channel ('-24', 'off')
 SQLITE_COLUMNS["content"] += [("loudness", "TEXT"), ("gainadj", "REAL")]
 SQLITE_COLUMNS["channels"].append(("loudtarget", "TEXT"))
+SQLITE_COLUMNS["channels"].append(("composite", "TEXT"))      # composite filter: light / strong
 
 
 # when an ad category may air: category -> ISO weeks ("48-53"); none = all year
@@ -386,14 +387,15 @@ def dayschedule(channel, date):
 # Channels
 # ---------------------------------------------------------------------------
 CHANNELCOLS = ("number, name, enabled, rf, notes, bumperset, logo, callsign, "
-               "logosecs, logopos, logosize, logomargin, audiolang, loudtarget")
+               "logosecs, logopos, logosize, logomargin, audiolang, loudtarget, composite")
 
 
 def _chan(r):
     return {"number": int(r[0]), "name": r[1], "enabled": bool(r[2]), "rf": r[3],
             "notes": r[4], "bumperset": r[5], "logo": r[6], "callsign": r[7],
             "logosecs": r[8], "logopos": r[9], "logosize": r[10], "logomargin": r[11],
-            "audiolang": r[12] if len(r) > 12 else None, "loudtarget": r[13] if len(r) > 13 else None}
+            "audiolang": r[12] if len(r) > 12 else None, "loudtarget": r[13] if len(r) > 13 else None,
+            "composite": r[14] if len(r) > 14 else None}
 
 
 # Audio language: a channel's preferred language, and a show's or item's own
@@ -498,6 +500,26 @@ def inwindow(categories, week, windows):
         if w is not None and week not in w:
             return False
     return True
+
+
+# Composite filter: the picture softened very slightly before it's encoded,
+# for channels watched over composite/RF on a CRT. Horizontally it calms dot
+# crawl and rainbowing on sharp edges (hard cartoon outlines); vertically it
+# stops thin horizontal lines twittering on an interlaced screen.
+COMPOSITE_LEVELS = {"off": "off (as sharp as the source)",
+                    "light": "light (a little softer: less dot crawl and flicker)",
+                    "strong": "strong (broadcast-style: least dot crawl and flicker, softest)"}
+
+
+def compositelevel(value):
+    """A channel's composite filter from what's stored or typed: 'light',
+    'strong', or None (off, the default). ValueError for anything else."""
+    v = (str(value).strip().lower() if value is not None else "")
+    if v in ("", "off", "none", "no", "default"):
+        return None
+    if v in COMPOSITE_LEVELS:
+        return v
+    raise ValueError(f"composite filter: {value!r} isn't off, light or strong")
 
 
 LOUD_TARGET = -24.0          # LUFS: ATSC A/85, US broadcast loudness

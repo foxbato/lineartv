@@ -28,7 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from pymediainfo import MediaInfo
 
-from lineartv import (dbquery, dbexec, LOUD_TARGET, loudtarget, MEDIA_ROOT, FRAME, DAYNAMES, chanstr, dayschedule, enabledchannels,
+from lineartv import (dbquery, dbexec, LOUD_TARGET, loudtarget, compositelevel, MEDIA_ROOT, FRAME, DAYNAMES, chanstr, dayschedule, enabledchannels,
                       tstofloat, getlen, gettablelen, gettime, getchannel, logogeometry, catset, adtags,
                       WIDE_DEFAULT, videogeometry, widemode, widefilters, langcode, adwindows, inwindow)
 
@@ -527,6 +527,15 @@ def tonemapping():
     return _TONEMAP_OK[0]
 
 
+# Composite filter (channels.composite): a small blur of the brightness only,
+# on the finished 720x480 frame. Horizontal 1-4-1 / 1-2-1 tames the detail near
+# the 3.58 MHz colour carrier that composite TVs see as dot crawl; vertical
+# 1-6-1 / 1-2-1 is the usual anti-twitter filter for interlaced screens.
+COMPOSITE = {"light": "convolution=0m='1 4 1 6 24 6 1 4 1':0rdiv=1/48",
+             "strong": "convolution=0m='1 2 1 2 4 2 1 2 1':0rdiv=1/16"}
+_COMPOSITE = {"filter": None}        # set by buildday for the channel it builds
+
+
 def buildfilters(inputfile, cropw, croph, cropx, cropy=0, wide=WIDE_DEFAULT):
     # crop: the picture area cropw x croph, starting cropx from the left and
     # cropy from the top (see addcontent.py autocrop). No crop if cropw is 0.
@@ -544,8 +553,9 @@ def buildfilters(inputfile, cropw, croph, cropx, cropy=0, wide=WIDE_DEFAULT):
     # SD colour: BT.709 (HD) and full-range sources converted to BT.601 studio range
     sd = ['scale=in_color_matrix=auto:out_color_matrix=bt601:in_range=auto:out_range=tv',
           'format=yuv420p', SD_COLOR]
+    comp = [_COMPOSITE["filter"]] if _COMPOSITE["filter"] else []
     # setpts: video starts at exactly 0, like the audio, so clips join frame-exact
-    return deint + fit + tm + sd + ['fps=60000/1001', 'setpts=PTS-STARTPTS']
+    return deint + fit + tm + sd + comp + ['fps=60000/1001', 'setpts=PTS-STARTPTS']
 
 
 def logofilter(filters, logo, vtrack=0):
@@ -553,12 +563,16 @@ def logofilter(filters, logo, vtrack=0):
     720x480 frames from logo['at'] for logo['secs'] seconds, fading in and out."""
     at, secs = logo["at"], logo["secs"]
     fade = min(0.5, secs / 4)
+    comp = _COMPOSITE["filter"]
+    if comp:                              # softened after the logo goes on, so the logo is too
+        filters = [f for f in filters if f != comp]
     return (f"[0:v:{vtrack}]{','.join(filters)}[base];"
             f"[1:v]scale={logo['w']}:{logo['h']},format=yuva420p,"
             f"fade=t=in:st={at:.3f}:d={fade:.3f}:alpha=1,"
             f"fade=t=out:st={at + secs - fade:.3f}:d={fade:.3f}:alpha=1[lg];"
             f"[base][lg]overlay=x={logo['x']}:y={logo['y']}:eof_action=pass:"
-            f"enable='between(t,{at:.3f},{at + secs:.3f})',format=yuv420p,{SD_COLOR}[v]")
+            f"enable='between(t,{at:.3f},{at + secs:.3f})',format=yuv420p,{SD_COLOR}"
+            + (f",{comp}" if comp else "") + "[v]")
 
 
 _STREAMS = {}
@@ -1258,6 +1272,13 @@ def buildday(channel, date):
         print(f"buildday: WARNING: seasonal ad categories not read ({ex}); every commercial can air")
         windows = {}
     _ADSEASON.update(week=date.isocalendar()[1], windows=windows, held=None)
+    try:
+        level = compositelevel((getchannel(channel) or {}).get("composite"))
+    except ValueError:
+        level = None
+    _COMPOSITE["filter"] = COMPOSITE.get(level)
+    if level:
+        print(f"buildday: composite filter {level}")
     _LOUD.clear()
     _STREAMS.clear()
     week = date.isocalendar()[1]

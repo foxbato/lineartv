@@ -130,6 +130,9 @@ ALTER TABLE content ADD COLUMN IF NOT EXISTS loudness TEXT NULL;
 ALTER TABLE content ADD COLUMN IF NOT EXISTS gainadj DOUBLE NULL;
 ALTER TABLE channels ADD COLUMN IF NOT EXISTS loudtarget VARCHAR(8) NULL;
 
+-- composite filter per channel: light / strong (NULL = off)
+ALTER TABLE channels ADD COLUMN IF NOT EXISTS composite VARCHAR(8) NULL;
+
 -- seasonal ad categories: a category's commercials only air in these ISO weeks (e.g. xmas: 48-53)
 CREATE TABLE IF NOT EXISTS adwindows (
   category VARCHAR(64) NOT NULL PRIMARY KEY,   -- lower case
