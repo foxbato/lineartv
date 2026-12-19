@@ -840,7 +840,12 @@ def mkpart(inputfile, outputfile, starttime, endtime, offset, nr, cropw, croph, 
     upmix = "pan=stereo|c0=c0|c1=c0," if channels == 1 else ""
     upmix += gainfilter(gain)            # loudness: one steady gain for the whole file
 
-    decoder = pickdecoder(inputfile) if end - start >= GPU_MIN_SECS else None
+    # Film (inverse telecine) decodes on the CPU: the GPU decoders drop the
+    # DVD's soft-pulldown flags, so repeatfields can't restore those fields,
+    # decimate's frame count runs short and the picture plays up to ~9% fast,
+    # drifting seconds ahead of the sound. SD MPEG-2 is cheap on the CPU.
+    decoder = (pickdecoder(inputfile)
+               if end - start >= GPU_MIN_SECS and getscan(inputfile) != "film" else None)
     began = time.time()
     for attempt in ((decoder, None) if decoder else (None,)):
         ok = _mkpart(inputfile, outputfile, start, end, frames, samples, filters, track, vtrack, upmix, logo, attempt)
