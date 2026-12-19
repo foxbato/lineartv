@@ -366,13 +366,21 @@ def getscan(sourcepath):
     without the flag goes by ffmpeg's idet. Both look at 600 frames from 20%
     of the way in (the opening is often black or a still title card); with
     the pulldown flags applied, pulldown repeats a field in about 2 frames of
-    5, true interlaced video doesn't. Remembered per file."""
+    5, true interlaced video doesn't. A progressive file at 50/60 frames a
+    second is never pulldown: film in it is whole frames held 2 and 3 times,
+    already right for 59.94, which inverse telecine would break (stutter).
+    Remembered per file."""
     if sourcepath in _SCAN:
         return _SCAN[sourcepath]
-    flag = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',
-                           'stream=field_order', '-of', 'csv=p=0', str(sourcepath)],
-                          capture_output=True, text=True).stdout
-    flagged = any(f.strip(",") in ("tt", "bb", "tb", "bt") for f in flag.split())   # TS lists it twice
+    probe = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+                            'stream=field_order,avg_frame_rate,r_frame_rate', '-of', 'default=nw=1',
+                            str(sourcepath)], capture_output=True, text=True).stdout
+    info = {}
+    for line in probe.splitlines():           # TS can list a stream twice: the first wins
+        k, _, v = line.partition("=")
+        info.setdefault(k.strip(), v.strip())
+    flagged = info.get("field_order", "") in ("tt", "bb", "tb", "bt")
+    fps = _rate(info.get("avg_frame_rate")) or _rate(info.get("r_frame_rate"))
     at = 0.2 * (gettime(sourcepath) or 0)
 
     def idet(filters):
@@ -391,8 +399,11 @@ def getscan(sourcepath):
     # interlaced or progressive: the frames as they are. Repeated fields: with
     # the DVD's pulldown flags applied (repeatfields), which is what shows soft
     # pulldown, but which also weaves progressive frames into combed-looking ones.
-    _, rep = idet("repeatfields,idet")
-    repeats = (rep[1] + rep[2]) / max(1, sum(rep)) if rep else 0.0
+    if not flagged and fps >= 40:
+        repeats = 0.0                         # 50/60p: no pulldown to undo
+    else:
+        _, rep = idet("repeatfields,idet")
+        repeats = (rep[1] + rep[2]) / max(1, sum(rep)) if rep else 0.0
     if repeats >= FILM_REPEATS:
         scan = "film"
     elif flagged:
@@ -407,6 +418,15 @@ def getscan(sourcepath):
             scan = "i" if tff + bff > prog else "p"
     _SCAN[sourcepath] = scan
     return scan
+
+
+def _rate(text):
+    """ffprobe's '60000/1001' as a number, or 0.0."""
+    try:
+        num, _, den = (text or "").partition("/")
+        return float(num) / float(den or 1)
+    except (ValueError, ZeroDivisionError):
+        return 0.0
 
 
 _DECODER = {}
