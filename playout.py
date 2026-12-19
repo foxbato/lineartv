@@ -894,10 +894,28 @@ def mkpart(inputfile, outputfile, starttime, endtime, offset, nr, cropw, croph, 
     return False
 
 
+_DEEP = {}
+
+
+def deepcolor(inputfile):
+    """Is the file's video more than 8 bits (10-bit HEVC, HDR...)? Remembered per file."""
+    if inputfile not in _DEEP:
+        fmt = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+                              'stream=pix_fmt', '-of', 'csv=p=0', str(inputfile)],
+                             capture_output=True, text=True).stdout.strip()
+        _DEEP[inputfile] = bool(re.search(r"(p010|p016|1[0246](le|be))", fmt))
+    return _DEEP[inputfile]
+
+
 def _mkpart(inputfile, outputfile, start, end, frames, samples, filters, track, vtrack, upmix, logo, decoder):
     cmd = ['ffmpeg', '-hide_banner', '-nostdin', '-y']
     if decoder:
         cmd += ['-hwaccel', 'cuda', '-c:v', decoder]
+        if deepcolor(inputfile):
+            # 10-bit frames come from the GPU decoder as p010, which jellyfin-ffmpeg's
+            # colour conversion (scale with in_color_matrix/in_range) reads ~64x too
+            # dark: the picture almost black. As the CPU decoder's format, they're fine.
+            filters = ['format=yuv420p10le'] + filters
     cmd += ['-ss', f"{start:.3f}", '-i', inputfile]    # exact seek; output starts at `start`
     if logo:
         # the logo image as a second input, repeated as video at the same rate
