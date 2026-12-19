@@ -146,6 +146,7 @@ SQLITE_COLUMNS = {
 SQLITE_COLUMNS["content"] += [("adcats", "TEXT COLLATE NOCASE"), ("opid", "INTEGER"), ("edid", "INTEGER"),
                               ("wide", "TEXT")]
 SQLITE_COLUMNS["shows"].append(("wide", "TEXT"))
+SQLITE_COLUMNS["shows"].append(("firstbreak", "INTEGER"))      # autogen: no break before this (seconds)
 for _t in ("channels", "shows", "content"):          # audio language / track choice
     SQLITE_COLUMNS[_t].append(("audiolang", "TEXT"))
 # loudness: measured per file (JSON, see playout.loudnessof), a manual

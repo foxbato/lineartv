@@ -5,7 +5,7 @@ Run your own retro cable TV channels from a video library: shows, movies, commer
 ## What it does
 
 - **Scheduling.** Channels follow a weekly plan of blocks ("weekdays 06:00–09:00 kids", "Saturday 20:00 prime"). The scheduler fills the blocks with shows, gives each show the next episode, keeps multi-part stories in order, and spreads repeats out. Seasons change the plan through the year.
-- **Breaks and commercials.** Breaks are found automatically from the black frames in each episode (autogen), with adjustable sensitivity. Commercials are picked by ad category: cartoons get toy ads, and a block can exclude categories ("no beer during kids' shows"). A compilation of old commercials can be split into single ads.
+- **Breaks and commercials.** Breaks are found automatically from the black frames in each episode (autogen), with adjustable sensitivity and, per show, how far in the first break may come (for long cold opens). Commercials are picked by ad category: cartoons get toy ads, and a block can exclude categories ("no beer during kids' shows"). A compilation of old commercials can be split into single ads.
 - **Picture.** Borders and frame graphics around the picture are cropped automatically. Full-frame 16:9 parts, such as an uploader's intro, can be cut. Pictures wider than 4:3 are letterboxed, centre-cut or squeezed. A channel logo ("bug") can be shown.
 - **Sound.** Every file is brought to the same loudness (EBU R128, −24 LUFS by default), and the audio language can be chosen per channel, show or episode.
 - **Playout.** Each day is built ahead of time into one file per channel (720×480, 59.94p, H.264), then streamed live over HTTP: channel N is at `http://SERVER:8000+N/`, with its XMLTV guide at `/epg.xml` on the same port.

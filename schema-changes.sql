@@ -117,6 +117,9 @@ ALTER TABLE content ADD COLUMN IF NOT EXISTS wide VARCHAR(10) NULL;
 -- autogen black sensitivity per show (1-5; NULL = normal, 3)
 ALTER TABLE shows ADD COLUMN IF NOT EXISTS blacklevel TINYINT NULL;
 
+-- autogen: the first break no sooner than this many seconds into the programme (NULL = 300, 5 minutes)
+ALTER TABLE shows ADD COLUMN IF NOT EXISTS firstbreak SMALLINT NULL;
+
 -- audio language / track choice: a channel's preferred language; a show's or item's own (language or #N)
 ALTER TABLE channels ADD COLUMN IF NOT EXISTS audiolang VARCHAR(8) NULL;
 ALTER TABLE shows ADD COLUMN IF NOT EXISTS audiolang VARCHAR(8) NULL;

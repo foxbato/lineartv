@@ -487,10 +487,30 @@ def blacklevel(value):
     raise SystemExit(f"black sensitivity is 1-5 or one of: {', '.join(lv[0] for lv in BLACK_LEVELS.values())}")
 
 
-def segmentgen(sourcepath, timeslotlen, cutwide=False, crop=None, black=None, info=None):
+FIRST_BREAK = 300          # seconds: no break sooner than this into the programme (cold open, titles)
+FIRST_BREAK_MAX = 1800
+
+
+def firstbreakval(value):
+    """'7.5' (minutes) -> 450 seconds; '', 'default' or 5 minutes -> None."""
+    v = str(value if value is not None else "").strip().lower()
+    if v in ("", "default", "none"):
+        return None
+    try:
+        secs = round(float(v.rstrip("m")) * 60)
+    except ValueError:
+        raise SystemExit(f"first break: {value!r} isn't a number of minutes (e.g. 7 or 7.5)")
+    if not 0 <= secs <= FIRST_BREAK_MAX:
+        raise SystemExit(f"first break: between 0 and {FIRST_BREAK_MAX // 60} minutes")
+    return None if secs == FIRST_BREAK else secs
+
+
+def segmentgen(sourcepath, timeslotlen, cutwide=False, crop=None, black=None, info=None, firstbreak=None):
     """Break points for one file, as 'start-end;start-end...'. cutwide: also
     leave out full-frame (16:9) stretches around a framed picture (see
-    widespans); crop is the picture area (w, h, x, y), found if not given."""
+    widespans); crop is the picture area (w, h, x, y), found if not given.
+    firstbreak: seconds into the programme before which no break is taken
+    (default FIRST_BREAK); later breaks follow at least 1400 s after that."""
     sourcepath = sourcepath.replace("\\", "")
     vlength = gettime(sourcepath)
     if vlength is None:
@@ -547,7 +567,10 @@ def segmentgen(sourcepath, timeslotlen, cutwide=False, crop=None, black=None, in
     cuts = int(float(timeslotlen) // 1800)   # one break per half hour of slot
     if info is not None:
         info["wanted"] = cuts
-    cutafter = progs[0][0] + 300               # counted from where the programme starts
+    first = FIRST_BREAK if firstbreak is None else firstbreak
+    if first != FIRST_BREAK:
+        print(f"  {name}: first break no sooner than {first / 60:g} min in")
+    cutafter = progs[0][0] + first             # counted from where the programme starts
     cutpoints = []
     for bstart, bend in blacks:
         if cuts < 1:
@@ -594,7 +617,7 @@ def autogen(showid=None, cutwide=False, redo=False, contentid=None, black=None):
     replacing their current segments. black: black sensitivity 1-5 for this
     run, instead of each show's (shows.blacklevel, else normal)."""
     cols = ("c.id, c.timeslotlen, c.sourcepath, s.cutwide, c.cropw, c.croph, c.cropx, c.cropy, s.blacklevel, "
-            "c.segments, c.title")
+            "c.segments, c.title, s.firstbreak")
     join = "FROM content c LEFT JOIN shows s ON s.id = c.showid AND c.type = 'show' "
     # nothing is reset up front: an item keeps its segments unless new ones are found
     if contentid is not None:
@@ -625,12 +648,12 @@ def autogen(showid=None, cutwide=False, redo=False, contentid=None, black=None):
         rows = _pending(rows)
         print(_pendingnote(rows, "item"))
     saved, nobreaks = 0, []
-    for epid, timeslotlen, sourcepath, showwide, cw, ch, cx, cy, showblack, old, etitle in rows:
+    for epid, timeslotlen, sourcepath, showwide, cw, ch, cx, cy, showblack, old, etitle, first in rows:
         lv = black or (showblack if showblack in BLACK_LEVELS else None)
         info = {}
         try:
             segments = segmentgen(sourcepath, timeslotlen, bool(cutwide or showwide),
-                                  (cw, ch, cx or 0, cy or 0) if cw and ch else None, lv, info)
+                                  (cw, ch, cx or 0, cy or 0) if cw and ch else None, lv, info, first)
         except RuntimeError as e:
             print(e)
             continue
@@ -771,6 +794,16 @@ def setblacklevel(showid, value):
     dbexec("UPDATE shows SET blacklevel = %s WHERE id = %s", (lv, showid))
     n = lv or BLACK_DEFAULT
     print(f"show #{showid}: black sensitivity {n} ({BLACK_LEVELS[n][0]}) when its breaks are found"
+          f" (for episodes already done: addcontent.py autogen --show {showid} --redo)")
+
+
+def setfirstbreak(showid, value):
+    if not dbquery("SELECT id FROM shows WHERE id = %s", (showid,)):
+        raise SystemExit(f"no show #{showid}")
+    secs = firstbreakval(value)
+    dbexec("UPDATE shows SET firstbreak = %s WHERE id = %s", (secs, showid))
+    n = FIRST_BREAK if secs is None else secs
+    print(f"show #{showid}: autogen takes no break sooner than {n / 60:g} min into an episode"
           f" (for episodes already done: addcontent.py autogen --show {showid} --redo)")
 
 
@@ -1783,6 +1816,10 @@ def main(argv):
     p.add_argument("level", help="1-5 or strictest/strict/normal/loose/loosest, or default (normal); "
                                  "try loose for tapes whose black is grey or noisy")
 
+    p = sub.add_parser("firstbreak", help="set how far into a show's episodes autogen starts looking for breaks")
+    p.add_argument("showid", type=int)
+    p.add_argument("minutes", help="e.g. 8 or 7.5 (cold open and titles before the first break), or default (5)")
+
     p = sub.add_parser("cutwide", help="set whether a show's full-frame (16:9) parts are cut by autogen")
     p.add_argument("showid", type=int)
     p.add_argument("state", choices=["on", "off"])
@@ -1926,6 +1963,8 @@ def main(argv):
         setcutwide(a.showid, a.state == "on")
     elif a.cmd == "blacklevel":
         setblacklevel(a.showid, a.level)
+    elif a.cmd == "firstbreak":
+        setfirstbreak(a.showid, a.minutes)
     elif a.cmd == "audio":
         setaudio(a.show, a.id, a.choice)
     elif a.cmd == "adwindow":
