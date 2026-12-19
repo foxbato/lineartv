@@ -510,7 +510,8 @@ def segmentgen(sourcepath, timeslotlen, cutwide=False, crop=None, black=None, in
     leave out full-frame (16:9) stretches around a framed picture (see
     widespans); crop is the picture area (w, h, x, y), found if not given.
     firstbreak: seconds into the programme before which no break is taken
-    (default FIRST_BREAK); later breaks follow at least 1400 s after that."""
+    (default FIRST_BREAK). Later breaks keep their usual places (1400 s
+    apart, counted from the default first break), whatever firstbreak is."""
     sourcepath = sourcepath.replace("\\", "")
     vlength = gettime(sourcepath)
     if vlength is None:
@@ -571,6 +572,7 @@ def segmentgen(sourcepath, timeslotlen, cutwide=False, crop=None, black=None, in
     if first != FIRST_BREAK:
         print(f"  {name}: first break no sooner than {first / 60:g} min in")
     cutafter = progs[0][0] + first             # counted from where the programme starts
+    later = progs[0][0] + FIRST_BREAK          # later breaks: as if the first were the default
     cutpoints = []
     for bstart, bend in blacks:
         if cuts < 1:
@@ -585,7 +587,8 @@ def segmentgen(sourcepath, timeslotlen, cutwide=False, crop=None, black=None, in
             middle = times[(len(times) - 1) // 2]
             cutpoints.append(round(float(bstart) + float(middle), 3))
             cuts -= 1
-            cutafter += 1400
+            later += 1400
+            cutafter = later
 
     if info is not None:
         info["breaks"] = len(cutpoints)
