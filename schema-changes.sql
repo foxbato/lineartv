@@ -132,6 +132,8 @@ ALTER TABLE channels ADD COLUMN IF NOT EXISTS loudtarget VARCHAR(8) NULL;
 
 -- composite filter per channel: light / strong (NULL = off)
 ALTER TABLE channels ADD COLUMN IF NOT EXISTS composite VARCHAR(8) NULL;
+-- and a show's own, for its episodes: off / light / strong (NULL = the channel's)
+ALTER TABLE shows ADD COLUMN IF NOT EXISTS composite VARCHAR(8) NULL;
 
 -- seasonal ad categories: a category's commercials only air in these ISO weeks (e.g. xmas: 48-53)
 CREATE TABLE IF NOT EXISTS adwindows (

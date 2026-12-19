@@ -22,7 +22,7 @@ from guessit import guessit
 
 from lineartv import (dbquery, dbexec, getmaxid, gettime, get_files_pathlib, getlen, tstofloat, hascat,
                       catset, catlist, adtags, dashvalues, audiopref, describeaudio,
-                      setadwindow, tidyweeks)
+                      setadwindow, tidyweeks, showcomposite)
 import adsplit
 
 
@@ -808,6 +808,18 @@ def setfirstbreak(showid, value):
     n = FIRST_BREAK if secs is None else secs
     print(f"show #{showid}: autogen takes no break sooner than {n / 60:g} min into an episode"
           f" (for episodes already done: addcontent.py autogen --show {showid} --redo)")
+
+
+def setcomposite(showid, value):
+    if not dbquery("SELECT id FROM shows WHERE id = %s", (showid,)):
+        raise SystemExit(f"no show #{showid}")
+    try:
+        v = showcomposite(value)
+    except ValueError as ex:
+        raise SystemExit(str(ex))
+    dbexec("UPDATE shows SET composite = %s WHERE id = %s", (v, showid))
+    print(f"show #{showid}: composite filter " + (f"{v} for its episodes" if v else "as its channel's")
+          + ". Rebuild the day files it airs on to see the change.")
 
 
 def setaudio(showid=None, contentid=None, value=None):
@@ -1823,6 +1835,11 @@ def main(argv):
     p.add_argument("showid", type=int)
     p.add_argument("minutes", help="e.g. 8 or 7.5 (cold open and titles before the first break), or default (5)")
 
+    p = sub.add_parser("composite", help="soften a show's episodes for composite/RF TVs (its own setting, not the channel's)")
+    p.add_argument("showid", type=int)
+    p.add_argument("level", choices=["channel", "off", "light", "strong"],
+                   help="channel = follow the channel's setting (default); off, light or strong for this show")
+
     p = sub.add_parser("cutwide", help="set whether a show's full-frame (16:9) parts are cut by autogen")
     p.add_argument("showid", type=int)
     p.add_argument("state", choices=["on", "off"])
@@ -1968,6 +1985,8 @@ def main(argv):
         setblacklevel(a.showid, a.level)
     elif a.cmd == "firstbreak":
         setfirstbreak(a.showid, a.minutes)
+    elif a.cmd == "composite":
+        setcomposite(a.showid, a.level)
     elif a.cmd == "audio":
         setaudio(a.show, a.id, a.choice)
     elif a.cmd == "adwindow":

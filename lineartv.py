@@ -154,6 +154,7 @@ for _t in ("channels", "shows", "content"):          # audio language / track ch
 SQLITE_COLUMNS["content"] += [("loudness", "TEXT"), ("gainadj", "REAL")]
 SQLITE_COLUMNS["channels"].append(("loudtarget", "TEXT"))
 SQLITE_COLUMNS["channels"].append(("composite", "TEXT"))      # composite filter: light / strong
+SQLITE_COLUMNS["shows"].append(("composite", "TEXT"))         # a show's own: off / light / strong (NULL: channel's)
 
 
 # when an ad category may air: category -> ISO weeks ("48-53"); none = all year
@@ -520,6 +521,19 @@ def compositelevel(value):
     if v in COMPOSITE_LEVELS:
         return v
     raise ValueError(f"composite filter: {value!r} isn't off, light or strong")
+
+
+def showcomposite(value):
+    """A show's composite filter: 'off', 'light' or 'strong' of its own, or
+    None to follow the channel. ValueError for anything else."""
+    v = (str(value).strip().lower() if value is not None else "")
+    if v in ("", "default", "channel", "channel's"):
+        return None
+    if v in ("none", "no"):
+        v = "off"
+    if v in COMPOSITE_LEVELS:
+        return v
+    raise ValueError(f"composite filter: {value!r} isn't channel, off, light or strong")
 
 
 LOUD_TARGET = -24.0          # LUFS: ATSC A/85, US broadcast loudness

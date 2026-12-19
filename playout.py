@@ -28,7 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from pymediainfo import MediaInfo
 
-from lineartv import (dbquery, dbexec, LOUD_TARGET, loudtarget, compositelevel, MEDIA_ROOT, FRAME, DAYNAMES, chanstr, dayschedule, enabledchannels,
+from lineartv import (dbquery, dbexec, LOUD_TARGET, loudtarget, compositelevel, showcomposite, MEDIA_ROOT, FRAME, DAYNAMES, chanstr, dayschedule, enabledchannels,
                       tstofloat, getlen, gettablelen, gettime, getchannel, logogeometry, catset, adtags,
                       WIDE_DEFAULT, videogeometry, widemode, widefilters, langcode, adwindows, inwindow)
 
@@ -533,7 +533,28 @@ def tonemapping():
 # 1-6-1 / 1-2-1 is the usual anti-twitter filter for interlaced screens.
 COMPOSITE = {"light": "convolution=0m='1 4 1 6 24 6 1 4 1':0rdiv=1/48",
              "strong": "convolution=0m='1 2 1 2 4 2 1 2 1':0rdiv=1/16"}
-_COMPOSITE = {"filter": None}        # set by buildday for the channel it builds
+_COMPOSITE = {"filter": None, "channel": None, "shows": {}}   # set by buildday; "filter" per clip
+
+
+def compositefor(contentid):
+    """The composite level for one clip: its show's own setting (episodes),
+    else the channel's. None = off."""
+    chan = _COMPOSITE["channel"]
+    if contentid is None:
+        return chan
+    if contentid not in _COMPOSITE["shows"]:
+        own = None
+        try:
+            row = dbquery("SELECT s.composite FROM content c JOIN shows s ON s.id = c.showid "
+                          "WHERE c.id = %s AND c.type = 'show'", (contentid,))
+            own = showcomposite(row[0][0]) if row else None
+        except (Exception, SystemExit):      # e.g. MariaDB without the column yet
+            own = None
+        _COMPOSITE["shows"][contentid] = own
+    own = _COMPOSITE["shows"][contentid]
+    if own is None:
+        return chan
+    return None if own == "off" else own
 
 
 def buildfilters(inputfile, cropw, croph, cropx, cropy=0, wide=WIDE_DEFAULT):
@@ -984,8 +1005,11 @@ def mkclips(channel, day, timeslot, segtable, reuse=None, logos=None):
                 gain = gainfor(channel, seg[1], src[1], track, nch)
             except Exception as ex:          # never lose a clip over loudness
                 print(f"loudness: WARNING: {seg[0]} #{seg[1]}: {ex}; no gain")
+        comp = compositefor(seg[1])
+        _COMPOSITE["filter"] = COMPOSITE.get(comp)
         key = (seg[1], seg[2].replace(" ", ""),
-               (logo["path"], logo["at"], logo["w"], logo["x"], logo["y"], logo["secs"]) if logo else None, audio, gain)
+               (logo["path"], logo["at"], logo["w"], logo["x"], logo["y"], logo["secs"]) if logo else None, audio, gain,
+               comp)
         if reuse is not None and key in reuse and os.path.exists(reuse[key]):
             try:
                 os.link(reuse[key], outputfile)
@@ -1276,7 +1300,7 @@ def buildday(channel, date):
         level = compositelevel((getchannel(channel) or {}).get("composite"))
     except ValueError:
         level = None
-    _COMPOSITE["filter"] = COMPOSITE.get(level)
+    _COMPOSITE.update(filter=COMPOSITE.get(level), channel=level, shows={})
     if level:
         print(f"buildday: composite filter {level}")
     _LOUD.clear()

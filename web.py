@@ -1111,10 +1111,14 @@ def removecontent(ids, what):
 
 def page_show(r, sid):
     s = db("SELECT id, title, category, timeslotlen, serial, seasonlock, adcats, cutwide, opid, edid, opplace, edplace, "
-           "wide, blacklevel, audiolang, firstbreak FROM shows WHERE id = %s", (int(sid),))
+           "wide, blacklevel, audiolang, firstbreak, composite FROM shows WHERE id = %s", (int(sid),))
     if not s:
         raise NotFound()
-    sid, title, cat, slot, serial, lock, ads, cutwide, opid, edid, opplace, edplace, wide, black, alang, first = s[0]
+    sid, title, cat, slot, serial, lock, ads, cutwide, opid, edid, opplace, edplace, wide, black, alang, first, comp = s[0]
+    compopts = [("", "the channel's")] + [(k, v.split(" (")[0]) for k, v in L.COMPOSITE_LEVELS.items()]
+    compsel = ('<select name="composite">' + "".join(
+        f'<option value="{k}"{" selected" if (comp or "") == k else ""}>{e(v)}</option>' for k, v in compopts)
+        + "</select>")
     firstval = "" if first is None else f"{first / 60:g}"
     eps = db("SELECT id, seasonid, episodeid, title, segments, sourcepath, cropw, croph FROM content "
              "WHERE showid = %s AND type = 'show' ORDER BY seasonid, episodeid, id", (sid,))
@@ -1156,6 +1160,7 @@ def page_show(r, sid):
 <label class="cb" title="When its breaks are found, leave out parts that fill the whole 16:9 frame instead of the framed picture: an uploader's intro, outro or plug"><input type="checkbox" name="cutwide" {'checked' if cutwide == 1 else ''}> cut full-frame 16:9 parts</label>
 <label title="How easily a frame counts as black when its breaks are found. Normal is right for clean video; loose or loosest finds breaks on tapes whose black is grey or noisy, or very short; strict or strictest stops dark scenes being taken for breaks.">Black sensitivity{blackselect("blacklevel", black)}</label>
 <label title="When its breaks are found, none is taken sooner than this many minutes into an episode: raise it for shows with a long cold open before the titles. Empty: {A.FIRST_BREAK // 60}.">First break after (min)<input name="firstbreak" class="xs" value="{firstval}" placeholder="{A.FIRST_BREAK // 60}"></label>
+<label title="Softens this show&#39;s episodes slightly for composite/RF TVs (less dot crawl on sharp outlines, less flicker on thin lines). The channel&#39;s setting unless chosen here; the ads in its breaks follow the channel. Takes effect on the next day built.">Composite filter{compsel}</label>
 <label title="For files with several audio tracks: a language (eng, ja…) or #2 for the second track. Empty: the channel's preferred language. An episode can choose its own.">Audio<input name="audiolang" class="s" list="langs" value="{e(alang or '')}" placeholder="channel&#39;s"></label>{langdatalist()}
 <div class="row" style="flex:1 1 100%;gap:10px">
 <label>OP {themeselect("opid", "op", opid)}</label>
@@ -1210,17 +1215,21 @@ def post_show(r, sid, action):
             opid, edid = formclip(r, "opid", "op", False), formclip(r, "edid", "ed", False)
             alang = formaudio(r)
             first = A.firstbreakval(r.f("firstbreak"))
+            try:
+                comp = L.showcomposite(r.f("composite"))
+            except ValueError as ex:
+                raise SystemExit(str(ex))
         except SystemExit as ex:
             back(url, False, str(ex))
         opplace = r.f("opplace") if r.f("opplace") in OP_PLACES else "before"
         edplace = r.f("edplace") if r.f("edplace") in ED_PLACES else "after"
         dbx("UPDATE shows SET title = %s, timeslotlen = %s, category = %s, serial = %s, seasonlock = %s, adcats = %s, "
             "cutwide = %s, opid = %s, edid = %s, opplace = %s, edplace = %s, wide = %s, blacklevel = %s, "
-            "audiolang = %s, firstbreak = %s WHERE id = %s",
+            "audiolang = %s, firstbreak = %s, composite = %s WHERE id = %s",
             (r.f("title").strip(), slot, normcats(r.f("category")), 1 if r.has("serial") else 0,
              1 if r.has("seasonlock") else 0, adcatsval(r.f("adcats")), 1 if r.has("cutwide") else 0,
              opid, edid, opplace, edplace, formwide(r),
-             None if formblack(r) in (None, A.BLACK_DEFAULT) else formblack(r), alang, first, sid))
+             None if formblack(r) in (None, A.BLACK_DEFAULT) else formblack(r), alang, first, comp, sid))
         note = _locked(themewarn, sid) if opid or edid else ""
         back(url, True, "Saved." + ("\n" + note if note else ""))
     if action == "autogen":
