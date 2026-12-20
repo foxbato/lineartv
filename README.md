@@ -7,6 +7,7 @@ Run your own retro cable TV channels from a video library: shows, movies, commer
 - **Scheduling.** Channels follow a weekly plan of blocks ("weekdays 06:00–09:00 kids", "Saturday 20:00 prime"). The scheduler fills the blocks with shows, gives each show the next episode, keeps multi-part stories in order, and spreads repeats out. Seasons change the plan through the year.
 - **Breaks and commercials.** Breaks are found automatically from the black frames in each episode (autogen), with adjustable sensitivity and, per show, how far in the first break may come (for long cold opens). Commercials are picked by ad category: cartoons get toy ads, and a block can exclude categories ("no beer during kids' shows"). A compilation of old commercials can be split into single ads.
 - **Picture.** Borders and frame graphics around the picture are cropped automatically. Full-frame 16:9 parts, such as an uploader's intro, can be cut. Pictures wider than 4:3 are letterboxed, centre-cut or squeezed. A channel logo ("bug") can be shown.
+- **Playlist channels.** A channel can simply play a list of clips over and over, in order or shuffled, with no time slots or commercials: library items, whole shows, or every video in a folder (new files join by themselves). Each day carries on where the last one stopped, and the guide lists every clip.
 - **Scrambled channels.** A channel can be scrambled like an old premium cable channel seen without its box: the picture tears into rolling diagonal bands with a bright blanking bar, colour mostly gone and flashing back at wrong hues, and the sound is a muffled murmur under a sync buzz.
 - **Composite-friendly picture.** An optional composite filter (light or strong), per channel or per show, softens the picture very slightly for CRTs fed by composite or RF: less dot crawl on sharp cartoon outlines and less interlace flicker on thin lines.
 - **Sound.** Every file is brought to the same loudness (EBU R128, −24 LUFS by default), and the audio language can be chosen per channel, show or episode.
@@ -22,7 +23,8 @@ Run your own retro cable TV channels from a video library: shows, movies, commer
 | `lineartv.py` | Shared code: database (SQLite or MariaDB), settings, helpers |
 | `addcontent.py` | Adding to the library: shows, episodes, movies, commercials, bumpers, test card, infomercials; autocrop, break finding, loudness |
 | `schedule.py` | The plan, seasons and schedule generation |
-| `channels.py` | Channels: name, call sign, logo, audio language, loudness, composite filter, scrambling |
+| `playlist.py` | Playlist channels: the list, and the timeline its clips run on |
+| `channels.py` | Channels: name, call sign, logo, audio language, loudness, composite filter, scrambling, playlists |
 | `playout.py` | Builds each day's file and streams the channels |
 | `guide.py` | XMLTV guide and the EPG Jr. feed |
 | `tuner.py` | HDHomeRun tuner emulation (Plex, Jellyfin, Channels) |

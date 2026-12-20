@@ -132,6 +132,18 @@ ALTER TABLE channels ADD COLUMN IF NOT EXISTS loudtarget VARCHAR(8) NULL;
 
 -- composite filter per channel: light / strong (NULL = off)
 ALTER TABLE channels ADD COLUMN IF NOT EXISTS composite VARCHAR(8) NULL;
+-- playlist channels: a list of clips played over and over, no slots or commercials
+ALTER TABLE channels ADD COLUMN IF NOT EXISTS kind VARCHAR(16) NULL;        -- playlist (NULL = scheduled)
+ALTER TABLE channels ADD COLUMN IF NOT EXISTS playorder VARCHAR(8) NULL;    -- shuffle (NULL = in order)
+CREATE TABLE IF NOT EXISTS playlist (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    channel INT NOT NULL,
+    pos INT NOT NULL,
+    kind VARCHAR(8) NOT NULL,          -- item / show / folder
+    ref VARCHAR(1024) NOT NULL,        -- content id / show id / folder path
+    KEY (channel)
+);
+
 -- scrambled channel (sync suppression look and sync buzz): sync (NULL = clear)
 ALTER TABLE channels ADD COLUMN IF NOT EXISTS scramble VARCHAR(8) NULL;
 -- and a show's own composite filter, for its episodes: off / light / strong (NULL = the channel's)

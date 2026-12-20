@@ -38,6 +38,7 @@ import lineartv as L
 import schedule as S
 import channels as C
 import addcontent as A
+import playlist as PL
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_PORT = 7070            # channel streams use 8001-8999
@@ -487,16 +488,82 @@ def page_channel(r, n):
 <label title="Every file is brought to this loudness, in LUFS, so shows and commercials play at the same level. -24 is the US broadcast standard; 'off' leaves files as they are.">Loudness<input name="loudtarget" class="xs" value="{e(c.get('loudtarget') or '')}" placeholder="{L.LOUD_TARGET:g}"></label>
 <label title="Softens the picture very slightly before it is encoded, for TVs fed by composite or RF: less dot crawl and rainbowing on sharp edges (hard cartoon outlines) and less flicker on thin lines. Takes effect on the next day built.">Composite filter<select name="composite">{"".join(f'<option value="{k}"{" selected" if (c.get("composite") or "off") == k else ""}>{e(v)}</option>' for k, v in L.COMPOSITE_LEVELS.items())}</select></label>
 <label title="Scrambles the whole channel like an old premium cable channel without its box: torn, rolling picture with colour mostly gone, muffled sound under a sync buzz. Takes effect on the next day built.">Scrambled<select name="scramble">{"".join(f'<option value="{k}"{" selected" if (c.get("scramble") or "off") == k else ""}>{e(v)}</option>' for k, v in L.SCRAMBLE_STYLES.items())}</select></label>
+<label title="Scheduled: the plan and schedule, with commercials in the breaks. Playlist: just plays its list of clips (below) over and over, no time slots or commercials.">Channel type<select name="kind">{"".join(f'<option value="{k}"{" selected" if (c.get("kind") or "") == k else ""}>{v}</option>' for k, v in (("", "scheduled"), ("playlist", "playlist")))}</select></label>
+<label title="A playlist channel's order: as listed, or shuffled (reshuffled every time the list comes round).">Playlist order<select name="playorder">{"".join(f'<option value="{k}"{" selected" if PL.playorder(c) == k else ""}>{v}</option>' for k, v in PL.ORDERS.items())}</select></label>
 <label class="cb"><input type="checkbox" name="enabled" {'checked' if c['enabled'] else ''}> on the air</label>
 <button class="go">Save</button></form>
 <p class="dim small">Switching a channel off or on takes effect within a minute; the nightly build and the guide skip channels that are off.</p></div>{langdatalist()}
-{logopanel(c, r.q("pick"))}
+{playlistpanel(c, r.q("pick") if r.q("pickfolder") else "")}
+{logopanel(c, "" if r.q("pickfolder") else r.q("pick"))}
 <h2>Remove</h2><div class="panel"><form method="post" action="/channel/{c['number']}/remove" class="row">
 <span>This channel has {e(have)}.</span>
 <label class="cb"><input type="checkbox" name="purge"> also delete its plan, schedule and own seasons</label>
 <button class="danger"{confirm(f"Remove channel {c['number']}? This can't be undone.")}>Remove channel</button></form>
 <p class="dim small">Its media folder is left alone. To take it off the air for now, untick "on the air" instead.</p></div>"""
     return layout(f"Channel {n}", body, "channels", r.msg)
+
+
+def playlistpanel(c, pickfolder=""):
+    n = c["number"]
+    es = _locked(PL.entries, n)
+    if not PL.isplaylist(c) and not es:
+        return ""
+    names = {}
+    for x in es:
+        if x["kind"] == "item":
+            row = db("SELECT c.title, c.type, s.title FROM content c LEFT JOIN shows s ON s.id = c.showid "
+                     "WHERE c.id = %s", (int(x["ref"]),))
+            names[x["id"]] = (f'<a href="/item/{e(x["ref"])}">{e(((row[0][2] + " - ") if row and row[0][2] else "") + (row[0][0] or "") if row else "(gone)")}</a>'
+                              f' <span class="dim">{e(row[0][1]) if row else ""}</span>')
+        elif x["kind"] == "show":
+            row = db("SELECT title FROM shows WHERE id = %s", (int(x["ref"]),))
+            cnt = db("SELECT COUNT(*) FROM content WHERE showid = %s AND type = 'show'", (int(x["ref"]),))[0][0]
+            names[x["id"]] = (f'<a href="/show/{e(x["ref"])}">{e(row[0][0]) if row else "(gone)"}</a>'
+                              f' <span class="dim">every episode ({cnt})</span>')
+        else:
+            ok = os.path.isdir(x["ref"])
+            names[x["id"]] = (f'{e(x["ref"])} <span class="dim">'
+                              + (f'every video file ({len(PL.folderfiles(x["ref"]))} now)' if ok else
+                                 '<span class="warn">folder missing</span>') + "</span>")
+
+    def btn(entry, action, label):
+        return (f'<form method="post" action="/channel/{n}/playlist" style="display:inline">'
+                f'<input type="hidden" name="action" value="{action}"><input type="hidden" name="entry" value="{entry}">'
+                f'<button class="small">{label}</button></form>')
+    rows = "".join(f'<tr><td class="dim num">{k}</td><td>{x["kind"]}</td><td>{names[x["id"]]}</td>'
+                   f'<td>{btn(x["id"], "up", "▲")} {btn(x["id"], "down", "▼")} {btn(x["id"], "remove", "Remove")}</td></tr>'
+                   for k, x in enumerate(es, 1))
+    table = (f'<table><tr><th></th><th>Kind</th><th>What</th><th></th></tr>{rows}</table>' if es else
+             '<p class="dim">The list is empty: add library items, shows or folders below.</p>')
+    shows = "".join(f'<option value="{sid}">{e(t)}</option>'
+                    for sid, t in db("SELECT id, title FROM shows ORDER BY title"))
+    state = (f'<p><b>{e(_locked(PL.describe, n))}</b>, {PL.ORDERS[PL.playorder(c)]}.</p>' if PL.isplaylist(c) else
+             '<p class="warn">This channel is scheduled, so it isn\'t playing this list: set Channel type to playlist above.</p>')
+    return f"""<h2>Playlist</h2><div class="panel">{state}{table}
+<form method="post" action="/channel/{n}/playlist" class="row"><input type="hidden" name="action" value="add"><input type="hidden" name="kind" value="item">
+<label>Library item #<input name="ref" class="xs" required></label><button class="go">Add item</button>
+<span class="dim small">the number in its page's address (/item/…)</span></form>
+<form method="post" action="/channel/{n}/playlist" class="row"><input type="hidden" name="action" value="add"><input type="hidden" name="kind" value="show">
+<label>Show<select name="ref">{shows}</select></label><button class="go">Add every episode</button></form>
+<form method="post" action="/channel/{n}/playlist" class="row"><input type="hidden" name="action" value="add"><input type="hidden" name="kind" value="folder">
+<label>Folder<span class="row" style="gap:6px"><input name="ref" class="l" value="{e(pickfolder)}" required>
+<a class="btn" href="/browse?dirs=1&back={q(f'/channel/{n}?pickfolder=1')}">Browse…</a></span></label><button class="go">Add folder</button></form>
+<p class="dim small">The clips play back to back, over and over: no time slots, commercials or filler. Items and episodes
+play their programme parts (any breaks marked in them are skipped); folder files play whole, and files added
+to a folder later join in by themselves. Each day carries on where the day before stopped; a change shows from
+the next day built, or rebuild today's from the <a href="/day/{n}">lineup</a> page.</p></div>"""
+
+
+def post_channel_playlist(r, n):
+    action = r.f("action")
+    if action == "add":
+        ok, out, _ = call(lambda *a: print(PL.add(*a)), int(n), r.f("kind"), r.f("ref").strip())
+    elif action in ("remove", "up", "down"):
+        fn = PL.remove if action == "remove" else (lambda ch, x: PL.move(ch, x, -1 if action == "up" else 1))
+        ok, out, _ = call(fn, int(n), r.f("entry"))
+    else:
+        ok, out = False, "unknown action"
+    back(f"/channel/{n}", ok, out, "Playlist saved.")
 
 
 def logopanel(c, pick=""):
@@ -571,7 +638,8 @@ def post_channel_edit(r, n):
     ok, out, _ = call(C.chanedit, int(n), r.has("enabled"), name=r.f("name"), callsign=r.f("callsign"),
                       rf=r.f("rf"), notes=r.f("notes"), bumperset=r.f("bumperset"),
                       audiolang=r.f("audiolang").strip(), loudtarget=r.f("loudtarget").strip(),
-                      composite=r.f("composite").strip() or "off", scramble=r.f("scramble").strip() or "off")
+                      composite=r.f("composite").strip() or "off", scramble=r.f("scramble").strip() or "off",
+                      kind=r.f("kind").strip(), playorder=r.f("playorder").strip() or "order")
     back(f"/channel/{n}", ok, out)
 
 
@@ -3541,6 +3609,7 @@ ROUTES = [
     ("GET", r"/", page_channels), ("POST", r"/channels/add", post_channel_add),
     ("GET", r"/channel/(\d+)", page_channel), ("POST", r"/channel/(\d+)/edit", post_channel_edit),
     ("POST", r"/channel/(\d+)/remove", post_channel_remove), ("POST", r"/channel/(\d+)/logo", post_channel_logo),
+    ("POST", r"/channel/(\d+)/playlist", post_channel_playlist),
     ("GET", r"/plan/(\d+)", page_plan), ("POST", r"/plan/(\d+)/add", post_plan_add),
     ("POST", r"/plan/(\d+)/edit/(\d+)", post_plan_edit), ("POST", r"/plan/(\d+)/remove/(\d+)", post_plan_remove),
     ("POST", r"/plan/(\d+)/generate", post_plan_generate),

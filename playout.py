@@ -19,6 +19,7 @@ import glob
 import random
 import subprocess
 import sys
+import playlist
 import time
 import queue
 import shutil
@@ -292,7 +293,24 @@ class AdPicker:
         return c, True
 
 
+# Playlist channels' folder files aren't in the library: each gets a temporary
+# negative id for the build, and the lookups below give it plain defaults
+# (no crop, the channel's audio language, loudness measured once and kept in
+# playlist.CACHE's folder).
+_VIRTUAL = {}                 # id -> path
+_VIRTUALID = {}               # path -> id
+
+
+def virtualid(path):
+    if path not in _VIRTUALID:
+        _VIRTUALID[path] = -(len(_VIRTUALID) + 1)
+        _VIRTUAL[_VIRTUALID[path]] = path
+    return _VIRTUALID[path]
+
+
 def getclipinfo(id):
+    if id is not None and id < 0:
+        return (id, _VIRTUAL.get(id), 0, 0, 0, 0, 0, 0)
     result = dbquery("SELECT id, sourcepath, oset, nr, cropw, croph, cropx, cropy FROM content WHERE id = %s", (id,))
     return result[0]
 
@@ -738,6 +756,8 @@ def loudnessof(contentid, path, track, channels, redo=False):
     content.loudness (again if the file changes, or with redo)."""
     if contentid is None or track is None:
         return None, None
+    if contentid < 0:
+        return fileloudness(path, track, channels, redo)
     row = dbquery("SELECT loudness, segments FROM content WHERE id = %s", (contentid,))
     segments = row[0][1] if row else None
     fid = loudfileid(path, segments)
@@ -761,6 +781,42 @@ def loudnessof(contentid, path, track, channels, redo=False):
         took = time.time() - began
         if took > 30:
             print(f"loudness: measuring {os.path.basename(path)} took {took:.0f}s (once per item)")
+    _LOUD[key] = (got[0], got[1])
+    return _LOUD[key]
+
+
+_FILELOUD = os.path.join(os.path.dirname(playlist.CACHE), "playlist-loudness.json")
+
+
+def fileloudness(path, track, channels, redo=False):
+    """(LUFS, peak) of a file that isn't in the library (a playlist folder's),
+    measured once and kept in a small file next to playlist.CACHE."""
+    fid = loudfileid(path, None)
+    key = (path, fid, track)
+    if key in _LOUD and not redo:
+        return _LOUD[key]
+    try:
+        with open(_FILELOUD) as f:
+            stored = json.load(f)
+    except (OSError, ValueError):
+        stored = {}
+    rec = stored.get(path) or {}
+    if rec.get("file") != fid:
+        rec = {"file": fid, "tracks": {}}
+    got = rec["tracks"].get(str(track))
+    if got is None or redo:
+        got = list(measureloudness(path, track, channels, None))
+        if got[0] is not None or got[1] is not None:
+            rec["tracks"][str(track)] = got
+            stored[path] = rec
+            try:
+                os.makedirs(os.path.dirname(_FILELOUD), exist_ok=True)
+                tmp = f"{_FILELOUD}.{os.getpid()}"
+                with open(tmp, "w") as f:
+                    json.dump(stored, f)
+                os.replace(tmp, _FILELOUD)
+            except OSError:
+                pass
     _LOUD[key] = (got[0], got[1])
     return _LOUD[key]
 
@@ -1423,12 +1479,14 @@ def buildday(channel, date):
     for f in glob.glob(os.path.join(tempdir, day + "-*-segment-*.ts")):
         os.remove(f)                                   # leftovers from an earlier build
 
-    items = getdayschedule(channel, date)
-    print(f"buildday: channel {channel}, {date} (week {week}, {day}): {len(items)} scheduled items")
     chan = getchannel(channel)
     logo = logogeometry(chan) if chan else None
     if logo:
         print(f"buildday: logo {os.path.basename(logo['path'])} for {logo['secs']:g}s once per programme")
+    if playlist.isplaylist(chan):
+        return buildplaylistday(channel, date, chan, day, logo)
+    items = getdayschedule(channel, date)
+    print(f"buildday: channel {channel}, {date} (week {week}, {day}): {len(items)} scheduled items")
 
     # the plan, for the blocks' ad categories
     try:
@@ -1509,6 +1567,45 @@ def buildday(channel, date):
               + (f" (logo in part {list(logos)[0] + 1} at {list(logos.values())[0]['at']:.0f}s)" if logos else "")
               + ads)
 
+    print(f"buildday: cut {pos:.3f}s (target {DAYSECONDS}s); reused {reuse.get('_count', 0)} "
+          f"repeated clips instead of cutting them again; joining")
+    return mkstream(channel, day, cleanup=True)
+
+
+def buildplaylistday(channel, date, chan, day, logo):
+    """A playlist channel's day: its clips back to back from where the
+    timeline puts this date (see playlist.py), no commercials or filler.
+    Lengths are measured from what was actually cut, so the day ends on
+    midnight to within a frame."""
+    plan = playlist.airings(channel, date, chan)
+    print(f"buildday: channel {channel}, {date} ({day}): playlist, "
+          f"{playlist.ORDERS[playlist.playorder(chan)]}, {playlist.describe(channel)}; "
+          f"{len(plan)} clips today")
+    if not plan:
+        print("buildday: ERROR: the playlist has nothing playable (empty list, or its files are missing)")
+        return False
+    pos, reuse = 0.0, {}
+    for i, a in enumerate(plan):
+        c = a["clip"]
+        want = a["start"] + a["length"] - pos          # to where this clip should end, from what's cut
+        if want < FRAME / 2:
+            continue
+        cid = c["id"] if c["kind"] == "content" else virtualid(c["path"])
+        segtable = [["show" if c["kind"] == "content" else "clip", cid, f"{lo:.3f}-{hi:.3f}"]
+                    for lo, hi in playlist.slice_parts(c["parts"], a["offset"], want)]
+        logos = {}
+        if logo and a["length"] >= logo["secs"] + 10:
+            spot = picklogo([["show"] + seg[1:] for seg in segtable], logo["secs"],   # folder clips too
+                            random.Random(f"{channel}/{date}/{a['start']:.3f}"))
+            logos = {k: dict(logo, at=at) for k, at in spot.items()}
+        made = mkclips(channel, day, f"p{i:05d}", segtable, reuse, logos)
+        pos += sum(cliplen(f) for f in made)
+        title = c["showtitle"] + (f" - {c['episodetitle']}" if c["episodetitle"] else "")
+        print(f"buildday: {int(a['start']) // 3600:02d}:{int(a['start']) % 3600 // 60:02d}:"
+              f"{int(a['start']) % 60:02d} {title}" + (f" (from {a['offset']:.0f}s)" if a["offset"] > 0.5 else ""))
+    if DAYSECONDS - pos > FRAME / 2:                   # a missing file: black to midnight
+        made = mkclips(channel, day, "p99999", planblack(DAYSECONDS - pos), reuse)
+        pos += sum(cliplen(f) for f in made)
     print(f"buildday: cut {pos:.3f}s (target {DAYSECONDS}s); reused {reuse.get('_count', 0)} "
           f"repeated clips instead of cutting them again; joining")
     return mkstream(channel, day, cleanup=True)

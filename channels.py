@@ -71,7 +71,8 @@ def showchannels():
 
 
 FIELDS = ("name", "callsign", "rf", "notes", "bumperset", "logo",
-          "logosecs", "logopos", "logosize", "logomargin", "audiolang", "loudtarget", "composite", "scramble")
+          "logosecs", "logopos", "logosize", "logomargin", "audiolang", "loudtarget", "composite", "scramble",
+          "kind", "playorder")
 
 
 def _checklogo(fields):
@@ -147,6 +148,16 @@ def chanedit(number, enabled=None, **fields):
             raise SystemExit(str(ex))
         if changes["audiolang"] and changes["audiolang"].startswith("#"):
             raise SystemExit("a channel's audio choice is a language (e.g. eng); track numbers are per show or item")
+    if "kind" in changes and changes["kind"] is not None:
+        k = changes["kind"].strip().lower()
+        if k not in ("", "scheduled", "schedule", "playlist"):
+            raise SystemExit(f"channel type: {changes['kind']!r} isn't scheduled or playlist")
+        changes["kind"] = "playlist" if k == "playlist" else ""
+    if "playorder" in changes and changes["playorder"] is not None:
+        o = changes["playorder"].strip().lower()
+        if o not in ("", "order", "shuffle"):
+            raise SystemExit(f"playlist order: {changes['playorder']!r} isn't order or shuffle")
+        changes["playorder"] = "shuffle" if o == "shuffle" else ""
     if "scramble" in changes and changes["scramble"] is not None:
         try:
             changes["scramble"] = scramblestyle(changes["scramble"]) or ""
@@ -190,6 +201,31 @@ def chanremove(number, purge=False):
           "was left alone.")
 
 
+def playlistcmd(number, action, args):
+    import playlist
+    c = getchannel(number)
+    if not c:
+        raise SystemExit(f"no channel {number}")
+    if action == "add":
+        if len(args) < 2:
+            raise SystemExit("playlist add: item ID, show ID or folder PATH")
+        print(playlist.add(number, args[0], " ".join(args[1:])))
+    elif action in ("remove", "up", "down"):
+        if len(args) != 1:
+            raise SystemExit(f"playlist {action}: the entry's # (from: channels.py playlist {number})")
+        if action == "remove":
+            playlist.remove(number, args[0])
+        else:
+            playlist.move(number, args[0], -1 if action == "up" else 1)
+    kind = "a playlist channel" if playlist.isplaylist(c) else \
+        f"not a playlist channel yet (channels.py edit {number} --type playlist)"
+    print(f"channel {number} {c['name']}: {kind}, {playlist.ORDERS[playlist.playorder(c)]}; "
+          f"{playlist.describe(number)}")
+    for e in playlist.entries(number):
+        print(f"  #{e['id']:<5} {e['kind']:7s} {e['ref']}")
+    return 0
+
+
 def main(argv):
     ap = argparse.ArgumentParser(prog="channels.py", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -218,6 +254,11 @@ def main(argv):
             p.add_argument("--loudness", dest="loudtarget",
                            help="loudness every file is brought to, in LUFS (default -24, US broadcast), "
                                 "or off; \"\" for the default")
+            p.add_argument("--type", dest="kind", choices=["scheduled", "playlist"],
+                           help="playlist: just plays its list of clips over and over, no time slots or "
+                                "commercials (the list: channels.py playlist N ...)")
+            p.add_argument("--order", dest="playorder", choices=["order", "shuffle"],
+                           help="a playlist channel's order: as listed (default) or shuffled")
             p.add_argument("--scramble", dest="scramble", choices=["on", "off"],
                            help="scramble the channel like an old premium cable channel: torn, rolling, "
                                 "mostly colourless picture and a muffled sound with sync buzz (default off)")
@@ -238,6 +279,12 @@ def main(argv):
     g.add_argument("--enable", action="store_true")
     g.add_argument("--disable", action="store_true")
 
+    p = sub.add_parser("playlist", help="a playlist channel's list of clips: show, add, remove, move")
+    p.add_argument("number", type=int)
+    p.add_argument("action", nargs="?", default="list", choices=["list", "add", "remove", "up", "down"])
+    p.add_argument("args", nargs="*", help="add: item ID | show ID | folder PATH; remove/up/down: ENTRY "
+                                           "(the # from list)")
+
     p = sub.add_parser("remove", help="remove a channel")
     p.add_argument("number", type=int)
     p.add_argument("--purge", action="store_true",
@@ -255,6 +302,8 @@ def main(argv):
                  **{k: getattr(a, k) for k in FIELDS})
     elif a.cmd == "remove":
         chanremove(a.number, a.purge)
+    elif a.cmd == "playlist":
+        return playlistcmd(a.number, a.action, a.args)
     showchannels()
     return 0
 

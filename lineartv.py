@@ -155,6 +155,10 @@ SQLITE_COLUMNS["content"] += [("loudness", "TEXT"), ("gainadj", "REAL")]
 SQLITE_COLUMNS["channels"].append(("loudtarget", "TEXT"))
 SQLITE_COLUMNS["channels"].append(("composite", "TEXT"))      # composite filter: light / strong
 SQLITE_COLUMNS["channels"].append(("scramble", "TEXT"))       # scrambled like a premium channel: sync
+SQLITE_COLUMNS["channels"] += [("kind", "TEXT"),               # playlist: plays its list over and over
+                               ("playorder", "TEXT")]          # ... shuffle, else in order
+SQLITE_TABLES["playlist"] = ("CREATE TABLE playlist (id INTEGER PRIMARY KEY, channel INTEGER NOT NULL, "
+                             "pos INTEGER NOT NULL, kind TEXT NOT NULL, ref TEXT NOT NULL)")
 SQLITE_COLUMNS["shows"].append(("composite", "TEXT"))         # a show's own: off / light / strong (NULL: channel's)
 
 
@@ -377,7 +381,12 @@ def _row(r):
 
 
 def dayschedule(channel, date):
-    """The schedule rows for the date's week and weekday, in time order."""
+    """The schedule rows for the date's week and weekday, in time order. A
+    playlist channel's are its clips for that date (see playlist.py)."""
+    chan = getchannel(channel)
+    if chan and (chan.get("kind") or "") == "playlist":
+        import playlist
+        return playlist.guiderows(channel, date, chan)
     week, day = dateinfo(date)
     rows = dbquery(f"SELECT {ROWCOLS} FROM schedule WHERE channel = %s AND week = %s "
                    "AND LOWER(LEFT(day, 3)) = %s ORDER BY hour, minute",
@@ -389,7 +398,8 @@ def dayschedule(channel, date):
 # Channels
 # ---------------------------------------------------------------------------
 CHANNELCOLS = ("number, name, enabled, rf, notes, bumperset, logo, callsign, "
-               "logosecs, logopos, logosize, logomargin, audiolang, loudtarget, composite, scramble")
+               "logosecs, logopos, logosize, logomargin, audiolang, loudtarget, composite, scramble, "
+               "kind, playorder")
 
 
 def _chan(r):
@@ -397,7 +407,8 @@ def _chan(r):
             "notes": r[4], "bumperset": r[5], "logo": r[6], "callsign": r[7],
             "logosecs": r[8], "logopos": r[9], "logosize": r[10], "logomargin": r[11],
             "audiolang": r[12] if len(r) > 12 else None, "loudtarget": r[13] if len(r) > 13 else None,
-            "composite": r[14] if len(r) > 14 else None, "scramble": r[15] if len(r) > 15 else None}
+            "composite": r[14] if len(r) > 14 else None, "scramble": r[15] if len(r) > 15 else None,
+            "kind": r[16] if len(r) > 16 else None, "playorder": r[17] if len(r) > 17 else None}
 
 
 # Audio language: a channel's preferred language, and a show's or item's own
