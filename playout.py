@@ -960,8 +960,13 @@ def mkpart(inputfile, outputfile, starttime, endtime, offset, nr, cropw, croph, 
 # buzz of the scrambling signal. The tearing is a precomputed map (x and y
 # source coordinates per pixel, a 40 s loop, made once) applied with remap.
 SCRAMBLE_SECS = 40
-SCRAMBLE_BAR = 30               # bright bar (blanking), then a dark sync strip
-SCRAMBLE_STRIP = 8
+SCRAMBLE_STRIPW = 38           # the blanking interval, past the right edge of each line:
+# its brightness across the strip (luma): up from the picture into a soft
+# bright bar, a slow sag, then down into the dark sync strip and back up a
+# little, as a set showing the blanking it should have hidden draws it
+SCRAMBLE_PROFILE = ([90, 120, 150, 172, 186, 194] + [198 - k for k in range(18)]
+                    + [160, 120, 80, 50, 34, 28, 26, 28, 34, 44, 56, 70, 80, 88])
+SCRAMBLE_SMEAR = "convolution=0m='0 0 0 0 0 0 0 0 0 0 1 2 3 2 1 0 0 0 0 0 0 0 0 0 0':0rdiv=1/9"
 SCRAMBLE_VERSION = 1
 _SCRAMBLE = {"style": None}     # set by buildday for the channel it builds
 # colour mostly off; brief locks at a drifting wrong hue (pseudo-random in t)
@@ -975,15 +980,26 @@ SCRAMBLE_AUDIO = ("aformat=channel_layouts=stereo,pan=stereo|c0=0.5*c0+0.5*c1|c1
 
 
 def scramblemaps():
-    """The tear maps (x, y), made the first time a scrambled channel is built."""
+    """The tear maps (x, y) and the blanking strip, made the first time a
+    scrambled channel is built."""
     d = os.path.join(MEDIA_ROOT, "scramble")
     xmap, ymap = (os.path.join(d, f"{k}map-v{SCRAMBLE_VERSION}.mkv") for k in "xy")
+    strip = os.path.join(d, f"blanking-{len(SCRAMBLE_PROFILE)}-{sum(SCRAMBLE_PROFILE)}.png")
+    if not os.path.exists(strip):
+        os.makedirs(d, exist_ok=True)
+        tmp = f"{strip}.{os.getpid()}.png"
+        with open(tmp + ".raw", "wb") as f:
+            f.write(bytes(SCRAMBLE_PROFILE) * 480)
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'gray', '-s',
+                        f"{len(SCRAMBLE_PROFILE)}x480", '-i', tmp + ".raw", tmp], check=True)
+        os.remove(tmp + ".raw")
+        os.replace(tmp, strip)
     if os.path.exists(xmap) and os.path.exists(ymap):
-        return xmap, ymap
+        return xmap, ymap, strip
     os.makedirs(d, exist_ok=True)
     print("buildday: making the scrambling maps (once)", flush=True)
     W, H = 720, 480
-    SW = W + SCRAMBLE_BAR + SCRAMBLE_STRIP
+    SW = W + SCRAMBLE_STRIPW
     fps = 60000 / 1001
     frames = int(SCRAMBLE_SECS * fps)
     rows = [b"".join(((x + k) % SW).to_bytes(2, "little") for x in range(W)) for k in range(SW)]
@@ -1007,7 +1023,7 @@ def scramblemaps():
             raise RuntimeError("scramblemaps: ffmpeg failed making the maps")
     os.replace(tmp["x"], xmap)
     os.replace(tmp["y"], ymap)
-    return xmap, ymap
+    return xmap, ymap, strip
 
 
 def scramblevideo(frames):
@@ -1015,18 +1031,20 @@ def scramblevideo(frames):
     input is the chain before it, its output the scrambled picture, ended
     after `frames` (in the graph: with -frames:v ffmpeg stopped the clip
     while the sound was still ~45 ms behind, so it came out short)."""
-    xmap, ymap = scramblemaps()
+    xmap, ymap, strip = scramblemaps()
     at = random.uniform(0, SCRAMBLE_SECS - 1)            # each clip starts somewhere new in the loop
-    sw = 720 + SCRAMBLE_BAR + SCRAMBLE_STRIP
+    sw = 720 + SCRAMBLE_STRIPW
 
     def movie(path):
         return (f"movie=filename='{path}':loop=0:seek_point={at:.2f},"
                 "setpts=N/(60000/1001)/TB")
     return (f"{SCRAMBLE_HUE},eq=contrast=0.85:brightness=0.08,"
-            f"pad={sw}:480:0:0:color=0xE1E1E1,"
-            f"drawbox=x={720 + SCRAMBLE_BAR}:y=0:w={SCRAMBLE_STRIP}:h=480:color=black:t=fill[scr];"
+            f"pad={sw}:480:0:0:color=black[scrp];"
+            f"movie=filename='{strip}',format=yuv420p[scrb];"
+            f"[scrp][scrb]overlay=x=720:y=0:eof_action=repeat[scr];"   # the blanking strip, held
             f"{movie(xmap)}[scrx];{movie(ymap)}[scry];"
-            f"[scr][scrx][scry]remap=fill=black,format=yuv420p,{SD_COLOR},trim=end_frame={frames}")
+            f"[scr][scrx][scry]remap=fill=black,format=yuv420p,"
+            f"{SCRAMBLE_SMEAR},{SD_COLOR},trim=end_frame={frames}")   # edges smeared a little sideways
 
 
 _DEEP = {}
