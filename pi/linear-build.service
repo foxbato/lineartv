@@ -1,8 +1,9 @@
 # SERVER side: nightly day-file build for all channels (run by linear-build.timer).
 # For each enabled channel: regenerates a season due to start within a week,
 # builds today's file if missing, builds tomorrow's, deletes yesterday's.
-# Channels are built one after another (NVENC limits how many encodes a
-# consumer GPU runs at once).
+# Channels build side by side, LINEARTV_BUILD_JOBS at a time (default 2; set it
+# in /etc/lineartv.env). A channel's day is never built twice at once: a
+# second build of the same day (say, a rebuild from the web UI) is refused.
 #
 # It builds every enabled channel (channels.py), so this file never needs
 # editing when channels change. Put the database password in

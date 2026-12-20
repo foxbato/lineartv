@@ -1295,6 +1295,23 @@ def mkstream(channel, day, cleanup=False):
         if os.path.exists(tmpfile):
             os.remove(tmpfile)
         return False
+    # ffmpeg's concat can stop at a clip it can't read and still exit 0; a
+    # short day file would then go on the air and the channel fall silent
+    # when it ran out. The joined file must be as long as its clips.
+    want = 0.0
+    with open(listfile) as f:
+        for line in f:
+            if line.startswith("duration "):
+                want += float(line.split()[1])
+    try:
+        got = float(gettime(tmpfile))
+    except (TypeError, ValueError, OSError):
+        got = None
+    if got is None or abs(got - want) > 2.0:
+        print(f"mkstream FAILED for {day}: the joined file is {got if got is None else round(got, 3)}s "
+              f"but its {count} clips add up to {want:.3f}s; kept the old {os.path.basename(outfile)}")
+        os.remove(tmpfile)
+        return False
     os.replace(tmpfile, outfile)
     if cleanup:
         for f in glob.glob(os.path.join(tempdir, day + "-*-segment-*.ts")):
@@ -1458,6 +1475,28 @@ def getdayschedule(channel, date):
 
 
 def buildday(channel, date):
+    """One build at a time per channel and weekday: a second build of the same
+    day would start by deleting the first one's clips (they share the temp
+    folder), and the first would then join only part of a day."""
+    import fcntl
+    chdir = MEDIA_ROOT + "/ch" + chanstr(channel)
+    os.makedirs(chdir + "/temp", exist_ok=True)
+    day = DAYNAMES[date.weekday()]
+    lock = open(f"{chdir}/temp/.build-{day}.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        print(f"buildday: ERROR: channel {channel}'s {day} file is already being built (another build is "
+              f"running); not starting a second one")
+        return False
+    try:
+        return _buildday(channel, date)
+    finally:
+        lock.close()
+
+
+def _buildday(channel, date):
     """Build the day file for `date` (a datetime.date) from the schedule.
 
     Week = ISO week of the date (the schedule repeats yearly), day = its weekday.
