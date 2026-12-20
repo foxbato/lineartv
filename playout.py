@@ -23,6 +23,7 @@ import playlist
 import time
 import queue
 import shutil
+import select
 import socket
 import threading
 from datetime import datetime, timedelta
@@ -1814,6 +1815,17 @@ def channelguide(channel, days=GUIDE_DAYS):
     return out.getvalue()
 
 
+def _hungup(conn):
+    """Has the client closed its end? (Readable with nothing to read.)"""
+    try:
+        readable, _, _ = select.select([conn], [], [], 0)
+        if not readable:
+            return False
+        return conn.recv(1, socket.MSG_PEEK) == b""
+    except (OSError, ValueError):
+        return True
+
+
 def _makehandler(relay, channel):
     class Handler(BaseHTTPRequestHandler):
         def _guide(self, body=True):
@@ -1858,7 +1870,12 @@ def _makehandler(relay, channel):
                     try:
                         data = q.get(timeout=1)
                     except queue.Empty:
-                        continue                 # brief silence, e.g. between ffmpeg runs
+                        # silence (between ffmpeg runs, or the channel isn't airing):
+                        # nothing is written, so a client that hung up would never
+                        # be noticed by a failed write and would pile up; look
+                        if _hungup(self.connection):
+                            break
+                        continue
                     self.wfile.write(data)
             except OSError:
                 pass                             # client went away

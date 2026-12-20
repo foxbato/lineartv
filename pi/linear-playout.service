@@ -20,6 +20,8 @@ After=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
+# every viewer of every channel is an open connection in this one process
+LimitNOFILE=65536
 User=lineartv
 EnvironmentFile=/etc/lineartv.env
 WorkingDirectory=/opt/lineartv
