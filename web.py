@@ -486,6 +486,7 @@ def page_channel(r, n):
 <label title="For files with several audio tracks: air this language's (else the file's default track). Shows and items can choose their own.">Audio language<input name="audiolang" class="s" list="langs" value="{e(c.get('audiolang') or '')}" placeholder="{LANG_HINT}"></label>
 <label title="Every file is brought to this loudness, in LUFS, so shows and commercials play at the same level. -24 is the US broadcast standard; 'off' leaves files as they are.">Loudness<input name="loudtarget" class="xs" value="{e(c.get('loudtarget') or '')}" placeholder="{L.LOUD_TARGET:g}"></label>
 <label title="Softens the picture very slightly before it is encoded, for TVs fed by composite or RF: less dot crawl and rainbowing on sharp edges (hard cartoon outlines) and less flicker on thin lines. Takes effect on the next day built.">Composite filter<select name="composite">{"".join(f'<option value="{k}"{" selected" if (c.get("composite") or "off") == k else ""}>{e(v)}</option>' for k, v in L.COMPOSITE_LEVELS.items())}</select></label>
+<label title="Scrambles the whole channel like an old premium cable channel without its box: torn, rolling picture with colour mostly gone, muffled sound under a sync buzz. Takes effect on the next day built.">Scrambled<select name="scramble">{"".join(f'<option value="{k}"{" selected" if (c.get("scramble") or "off") == k else ""}>{e(v)}</option>' for k, v in L.SCRAMBLE_STYLES.items())}</select></label>
 <label class="cb"><input type="checkbox" name="enabled" {'checked' if c['enabled'] else ''}> on the air</label>
 <button class="go">Save</button></form>
 <p class="dim small">Switching a channel off or on takes effect within a minute; the nightly build and the guide skip channels that are off.</p></div>{langdatalist()}
@@ -570,7 +571,7 @@ def post_channel_edit(r, n):
     ok, out, _ = call(C.chanedit, int(n), r.has("enabled"), name=r.f("name"), callsign=r.f("callsign"),
                       rf=r.f("rf"), notes=r.f("notes"), bumperset=r.f("bumperset"),
                       audiolang=r.f("audiolang").strip(), loudtarget=r.f("loudtarget").strip(),
-                      composite=r.f("composite").strip() or "off")
+                      composite=r.f("composite").strip() or "off", scramble=r.f("scramble").strip() or "off")
     back(f"/channel/{n}", ok, out)
 
 

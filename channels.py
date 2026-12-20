@@ -26,7 +26,7 @@ import os
 
 from lineartv import (dbquery, dbexec, chanstr, getchannel, allchannels, requirechannel,
                       MEDIA_ROOT, callsign, parselogopos, parselogosize, logopath, logosettings,
-                      LOGO_CORNERS, audiopref, loudtarget, compositelevel)
+                      LOGO_CORNERS, audiopref, loudtarget, compositelevel, scramblestyle)
 
 HTTP_BASE_PORT = 8000                      # must match playout.py
 
@@ -61,6 +61,8 @@ def showchannels():
             extras.append("loudness: off" if c["loudtarget"] == "off" else f"loudness: {c['loudtarget']} LUFS")
         if c.get("composite"):
             extras.append(f"composite filter: {c['composite']}")
+        if c.get("scramble"):
+            extras.append("SCRAMBLED")
         if c["notes"]:
             extras.append(c["notes"])
         print(f"{c['number']:>4}  {(c['name'] or '')[:20]:20} {callsign(c)[:5]:5} {'yes' if c['enabled'] else 'no':3} "
@@ -69,7 +71,7 @@ def showchannels():
 
 
 FIELDS = ("name", "callsign", "rf", "notes", "bumperset", "logo",
-          "logosecs", "logopos", "logosize", "logomargin", "audiolang", "loudtarget", "composite")
+          "logosecs", "logopos", "logosize", "logomargin", "audiolang", "loudtarget", "composite", "scramble")
 
 
 def _checklogo(fields):
@@ -145,6 +147,11 @@ def chanedit(number, enabled=None, **fields):
             raise SystemExit(str(ex))
         if changes["audiolang"] and changes["audiolang"].startswith("#"):
             raise SystemExit("a channel's audio choice is a language (e.g. eng); track numbers are per show or item")
+    if "scramble" in changes and changes["scramble"] is not None:
+        try:
+            changes["scramble"] = scramblestyle(changes["scramble"]) or ""
+        except ValueError as ex:
+            raise SystemExit(str(ex))
     if "composite" in changes and changes["composite"] is not None:
         try:
             changes["composite"] = compositelevel(changes["composite"]) or ""
@@ -211,6 +218,9 @@ def main(argv):
             p.add_argument("--loudness", dest="loudtarget",
                            help="loudness every file is brought to, in LUFS (default -24, US broadcast), "
                                 "or off; \"\" for the default")
+            p.add_argument("--scramble", dest="scramble", choices=["on", "off"],
+                           help="scramble the channel like an old premium cable channel: torn, rolling, "
+                                "mostly colourless picture and a muffled sound with sync buzz (default off)")
             p.add_argument("--composite", dest="composite", choices=["off", "light", "strong"],
                            help="soften the picture slightly for composite/RF on a CRT: less dot crawl on sharp "
                                 "edges and less flicker on thin lines (default off)")

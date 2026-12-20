@@ -154,6 +154,7 @@ for _t in ("channels", "shows", "content"):          # audio language / track ch
 SQLITE_COLUMNS["content"] += [("loudness", "TEXT"), ("gainadj", "REAL")]
 SQLITE_COLUMNS["channels"].append(("loudtarget", "TEXT"))
 SQLITE_COLUMNS["channels"].append(("composite", "TEXT"))      # composite filter: light / strong
+SQLITE_COLUMNS["channels"].append(("scramble", "TEXT"))       # scrambled like a premium channel: sync
 SQLITE_COLUMNS["shows"].append(("composite", "TEXT"))         # a show's own: off / light / strong (NULL: channel's)
 
 
@@ -388,7 +389,7 @@ def dayschedule(channel, date):
 # Channels
 # ---------------------------------------------------------------------------
 CHANNELCOLS = ("number, name, enabled, rf, notes, bumperset, logo, callsign, "
-               "logosecs, logopos, logosize, logomargin, audiolang, loudtarget, composite")
+               "logosecs, logopos, logosize, logomargin, audiolang, loudtarget, composite, scramble")
 
 
 def _chan(r):
@@ -396,7 +397,7 @@ def _chan(r):
             "notes": r[4], "bumperset": r[5], "logo": r[6], "callsign": r[7],
             "logosecs": r[8], "logopos": r[9], "logosize": r[10], "logomargin": r[11],
             "audiolang": r[12] if len(r) > 12 else None, "loudtarget": r[13] if len(r) > 13 else None,
-            "composite": r[14] if len(r) > 14 else None}
+            "composite": r[14] if len(r) > 14 else None, "scramble": r[15] if len(r) > 15 else None}
 
 
 # Audio language: a channel's preferred language, and a show's or item's own
@@ -521,6 +522,19 @@ def compositelevel(value):
     if v in COMPOSITE_LEVELS:
         return v
     raise ValueError(f"composite filter: {value!r} isn't off, light or strong")
+
+
+SCRAMBLE_STYLES = {"off": "no", "sync": "yes: sync suppression (torn picture, sync buzz)"}
+
+
+def scramblestyle(value):
+    """A channel's scrambling: 'sync', or None (clear, the default)."""
+    v = (str(value).strip().lower() if value is not None else "")
+    if v in ("", "off", "no", "none", "0", "clear"):
+        return None
+    if v in ("sync", "on", "yes", "1"):
+        return "sync"
+    raise ValueError(f"scramble: {value!r} isn't on or off")
 
 
 def showcomposite(value):

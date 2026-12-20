@@ -12,6 +12,7 @@ schedule made with schedule.py; shared pieces are in lineartv.py.
 """
 import io
 import json
+import math
 import os
 import re
 import glob
@@ -28,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from pymediainfo import MediaInfo
 
-from lineartv import (dbquery, dbexec, LOUD_TARGET, loudtarget, compositelevel, showcomposite, MEDIA_ROOT, FRAME, DAYNAMES, chanstr, dayschedule, enabledchannels,
+from lineartv import (dbquery, dbexec, LOUD_TARGET, loudtarget, compositelevel, showcomposite, scramblestyle, MEDIA_ROOT, FRAME, DAYNAMES, chanstr, dayschedule, enabledchannels,
                       tstofloat, getlen, gettablelen, gettime, getchannel, logogeometry, catset, adtags,
                       WIDE_DEFAULT, videogeometry, widemode, widefilters, langcode, adwindows, inwindow)
 
@@ -894,6 +895,84 @@ def mkpart(inputfile, outputfile, starttime, endtime, offset, nr, cropw, croph, 
     return False
 
 
+# --- scrambling (channels.scramble) ------------------------------------------
+# A scrambled channel looks like an old premium cable channel on a TV without
+# its box: with the sync suppressed the set can't find where each line starts,
+# so the picture tears into sliding diagonal bands with the blanking interval
+# showing as a bright bar, rolls, and loses colour (the colour burst is missed),
+# which flashes back at wrong hues. The sound is a muffled murmur under the
+# buzz of the scrambling signal. The tearing is a precomputed map (x and y
+# source coordinates per pixel, a 40 s loop, made once) applied with remap.
+SCRAMBLE_SECS = 40
+SCRAMBLE_BAR = 30               # bright bar (blanking), then a dark sync strip
+SCRAMBLE_STRIP = 8
+SCRAMBLE_VERSION = 1
+_SCRAMBLE = {"style": None}     # set by buildday for the channel it builds
+# colour mostly off; brief locks at a drifting wrong hue (pseudo-random in t)
+SCRAMBLE_HUE = ("hue=h='t*37+120*sin(t*0.31)':"
+                "s='if(gt(sin(t*1.7)*sin(t*2.9+1)*sin(t*0.61+2),0.4),0.35+0.55*abs(sin(t*23)),0.03)'")
+SCRAMBLE_AUDIO_BUZZ = "0.04*sgn(sin(2*PI*59.94*t))*(0.6+0.4*sin(2*PI*0.3*t))"
+SCRAMBLE_AUDIO = ("aformat=channel_layouts=stereo,pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1,"
+                  "lowpass=f=600,lowpass=f=600,lowpass=f=600,volume=2.5,"
+                  f"aeval='val(0)+{SCRAMBLE_AUDIO_BUZZ}|val(1)+{SCRAMBLE_AUDIO_BUZZ}',"
+                  "lowpass=f=900,highpass=f=40")
+
+
+def scramblemaps():
+    """The tear maps (x, y), made the first time a scrambled channel is built."""
+    d = os.path.join(MEDIA_ROOT, "scramble")
+    xmap, ymap = (os.path.join(d, f"{k}map-v{SCRAMBLE_VERSION}.mkv") for k in "xy")
+    if os.path.exists(xmap) and os.path.exists(ymap):
+        return xmap, ymap
+    os.makedirs(d, exist_ok=True)
+    print("buildday: making the scrambling maps (once)", flush=True)
+    W, H = 720, 480
+    SW = W + SCRAMBLE_BAR + SCRAMBLE_STRIP
+    fps = 60000 / 1001
+    frames = int(SCRAMBLE_SECS * fps)
+    rows = [b"".join(((x + k) % SW).to_bytes(2, "little") for x in range(W)) for k in range(SW)]
+    yrows = [v.to_bytes(2, "little") * W for v in range(H)]
+    rnd = random.Random(1984)
+    tmp = {k: v + f".{os.getpid()}.mkv" for k, v in (("x", xmap), ("y", ymap))}
+    enc = {k: subprocess.Popen(['ffmpeg', '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'gray16le',
+                                '-s', f"{W}x{H}", '-r', '60000/1001', '-i', '-', '-c:v', 'ffv1', tmp[k]],
+                               stdin=subprocess.PIPE) for k in "xy"}
+    for n in range(frames):
+        t = n / fps
+        slope = 1.6 + 0.5 * math.sin(t * 0.9)            # each line starts a little later: diagonal tear
+        roll = int(H * ((t * 0.12) % 1.0))               # the picture slowly rolling
+        enc["x"].stdin.write(b"".join(
+            rows[int(slope * y + 160 * t + 22 * math.sin(2 * math.pi * (y / 140 + t * 0.8))
+                     + rnd.gauss(0, 2.5)) % SW] for y in range(H)))
+        enc["y"].stdin.write(b"".join(yrows[(y + roll) % H] for y in range(H)))
+    for k in "xy":
+        enc[k].stdin.close()
+        if enc[k].wait() != 0:
+            raise RuntimeError("scramblemaps: ffmpeg failed making the maps")
+    os.replace(tmp["x"], xmap)
+    os.replace(tmp["y"], ymap)
+    return xmap, ymap
+
+
+def scramblevideo(frames):
+    """The filtergraph tail that scrambles the finished 720x480 picture; its
+    input is the chain before it, its output the scrambled picture, ended
+    after `frames` (in the graph: with -frames:v ffmpeg stopped the clip
+    while the sound was still ~45 ms behind, so it came out short)."""
+    xmap, ymap = scramblemaps()
+    at = random.uniform(0, SCRAMBLE_SECS - 1)            # each clip starts somewhere new in the loop
+    sw = 720 + SCRAMBLE_BAR + SCRAMBLE_STRIP
+
+    def movie(path):
+        return (f"movie=filename='{path}':loop=0:seek_point={at:.2f},"
+                "setpts=N/(60000/1001)/TB")
+    return (f"{SCRAMBLE_HUE},eq=contrast=0.85:brightness=0.08,"
+            f"pad={sw}:480:0:0:color=0xE1E1E1,"
+            f"drawbox=x={720 + SCRAMBLE_BAR}:y=0:w={SCRAMBLE_STRIP}:h=480:color=black:t=fill[scr];"
+            f"{movie(xmap)}[scrx];{movie(ymap)}[scry];"
+            f"[scr][scrx][scry]remap=fill=black,format=yuv420p,{SD_COLOR},trim=end_frame={frames}")
+
+
 _DEEP = {}
 
 
@@ -917,17 +996,23 @@ def _mkpart(inputfile, outputfile, start, end, frames, samples, filters, track, 
             # dark: the picture almost black. As the CPU decoder's format, they're fine.
             filters = ['format=yuv420p10le'] + filters
     cmd += ['-ss', f"{start:.3f}", '-i', inputfile]    # exact seek; output starts at `start`
+    scramble = _SCRAMBLE["style"] == "sync"
     if logo:
         # the logo image as a second input, repeated as video at the same rate
+        graph = logofilter(filters, logo, vtrack)
+        if scramble:                       # after the logo goes on, so it's scrambled too
+            graph = graph[:-len("[v]")] + "," + scramblevideo(frames) + "[v]"
         cmd += ['-loop', '1', '-framerate', '60000/1001', '-i', logo["path"],
-                '-filter_complex', logofilter(filters, logo, vtrack), '-map', '[v]']
+                '-filter_complex', graph, '-map', '[v]']
     else:
-        cmd += ['-map', f'0:v:{vtrack}', '-vf', ','.join(filters)]
+        vf = ','.join(filters) + ("," + scramblevideo(frames) if scramble else "")
+        cmd += ['-map', f'0:v:{vtrack}', '-vf', vf]
     if track is not None:
         cmd += ['-map', f'0:a:{track}']
+    cmd += [] if scramble else ['-frames:v', str(frames)]     # scrambled: ended by trim in the graph
     cmd += [
-        '-frames:v', str(frames),
-        '-af', f"{upmix}aresample=48000,apad,atrim=end_sample={samples},asetpts=PTS-STARTPTS",
+        '-af', f"{upmix}aresample=48000," + (SCRAMBLE_AUDIO + "," if scramble else "")
+               + f"apad,atrim=end_sample={samples},asetpts=PTS-STARTPTS",
         *VIDEO_ENC[VIDEO_ENCODER], *SD_COLOR_TAGS,
         '-c:a', 's302m', '-ac', '2', '-strict', '-2',     # PCM: see mkstream
         '-aspect', ar, '-muxdelay', '0', '-muxpreload', '0',
@@ -1319,6 +1404,13 @@ def buildday(channel, date):
     except ValueError:
         level = None
     _COMPOSITE.update(filter=COMPOSITE.get(level), channel=level, shows={})
+    try:
+        _SCRAMBLE["style"] = scramblestyle((getchannel(channel) or {}).get("scramble"))
+    except ValueError:
+        _SCRAMBLE["style"] = None
+    if _SCRAMBLE["style"]:
+        print("buildday: channel is scrambled")
+        scramblemaps()
     if level:
         print(f"buildday: composite filter {level}")
     _LOUD.clear()
