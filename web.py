@@ -716,11 +716,12 @@ def page_plan(r, n):
 <td><input name="start" class="xs" form="{fid}" value="{hm(b['start'])}"> - <input name="end" class="xs" form="{fid}" value="{hm(b['end'])}"></td>
 <td><input name="category" class="m" list="cats" form="{fid}" value="{e(b['category'])}"></td>
 <td><input name="adcats" class="s" list="fcats" form="{fid}" value="{e(b['adcats'])}" placeholder="any"></td>
+<td>{themeselect("opid", "op", b.get("opid")).replace('<select name="opid">', f'<select name="opid" form="{fid}">')}</td>
 <td>{seasonselect(snames, b['season'], fid)}</td>
 <td style="white-space:nowrap"><form id="{fid}" method="post" action="/plan/{ch}/edit/{b['id']}" class="inline"><button>Save</button></form>
 <form method="post" action="/plan/{ch}/remove/{b['id']}" class="inline"><button class="danger"{confirm(f"Remove block #{b['id']} ({b['category']})?")}>Remove</button></form></td></tr>"""
     if not rows:
-        rows = '<tr><td colspan="7" class="dim">No blocks yet: everything airs filler. Add one below.</td></tr>'
+        rows = '<tr><td colspan="8" class="dim">No blocks yet: everything airs filler. Add one below.</td></tr>'
     warn = ""
     for a, b, days in clashes:
         warn += (f'<li>#{a["id"]} and #{b["id"]} overlap on {e(S.fmtdays(days))} '
@@ -746,16 +747,19 @@ schedule, including hand edits. The nightly job regenerates each season {S.REGEN
 <p class="dim">Which category airs when. Blocks for one season only are striped. Category "infomercials" schedules infomercials. Category "movie" schedules movies; "movie:<i>name</i>" only movies in that category
 (tag one movie <i>loop</i> and a <i>movie:loop</i> block plays it over and over).</p>
 {weekgrid(blocks, clashids)}
-<h2>Blocks</h2><div class="panel"><table><tr><th class="num">id</th><th>days</th><th>time</th><th>category</th><th>ads</th><th>season</th><th></th></tr>{rows}</table>
+<h2>Blocks</h2><div class="panel"><table><tr><th class="num">id</th><th>days</th><th>time</th><th>category</th><th>ads</th><th>OP</th><th>season</th><th></th></tr>{rows}</table>
 <p class="dim small">Ads: which commercials play in the block (matched against commercials' categories); empty = any.
 -name leaves a category out: <i>kids, -cereal</i>, or <i>-beer</i> for anything but beer. A show's own ad categories
-win over the block's, but the block's exclusions apply to every show in it.</p></div>
+win over the block's, but the block's exclusions apply to every show in it.<br>
+OP: an opening run at the start of the block, in front of its first show (and before that show's own OP); it takes
+its time from that slot's commercials, and is left out with a warning in the build log if the slot has no room.</p></div>
 <h2>Add a block</h2><div class="panel"><form method="post" action="/plan/{ch}/add" class="row">
 <div class="row" style="gap:6px">{dayboxes('', [])}</div>
 <label>From<input name="start" class="xs" placeholder="06:00" required></label>
 <label>To<input name="end" class="xs" placeholder="09:00" required></label>
 <label>Category<input name="category" class="m" list="cats" required></label>
 <label>Ads<input name="adcats" class="s" list="fcats" placeholder="any"></label>
+<label>OP {themeselect("opid", "op", None)}</label>
 <label>Season{seasonselect(snames, None)}</label><button class="go">Add</button></form>
 <p class="dim small">Times are HH:MM, 24-hour; use 24:00 for midnight at the end of the day.</p></div>
 {gapnote}{gen}{datalist("cats", cats + ["movie", "infomercials"] + ["movie:" + c for c in moviecats()])}{datalist("fcats", adcats)}"""
@@ -768,7 +772,7 @@ def post_plan_add(r, n):
     except SystemExit as ex:
         back(f"/plan/{n}", False, str(ex))
     ok, out, _ = call(S.planadd, int(n), days, f"{r.f('start')}-{r.f('end')}", r.f("category"),
-                      r.f("season") or None, r.f("adcats"))
+                      r.f("season") or None, r.f("adcats"), r.f("opid"))
     back(f"/plan/{n}", ok, out, "Block added.")
 
 
@@ -779,7 +783,7 @@ def post_plan_edit(r, n, bid):
         back(f"/plan/{n}#b{bid}", False, str(ex))
     season = r.f("season")
     ok, out, _ = call(S.planedit, int(n), int(bid), days, f"{r.f('start')}-{r.f('end')}",
-                      r.f("category") or None, season or None, not season, r.f("adcats"))
+                      r.f("category") or None, season or None, not season, r.f("adcats"), r.f("opid"))
     back(f"/plan/{n}", ok, out, f"Block #{bid} saved.")
 
 

@@ -141,7 +141,7 @@ SQLITE_COLUMNS = {
     "shows": [("tvmazeid", "INTEGER"), ("tmdbid", "INTEGER"), ("metasource", "TEXT"),
               ("adcats", "TEXT COLLATE NOCASE"), ("cutwide", "INTEGER"), ("blacklevel", "INTEGER"), ("opid", "INTEGER"),
               ("edid", "INTEGER"), ("opplace", "TEXT"), ("edplace", "TEXT")],
-    "plan": [("adcats", "TEXT COLLATE NOCASE")],
+    "plan": [("adcats", "TEXT COLLATE NOCASE"), ("opid", "INTEGER")],     # opid: the block's OP
 }
 SQLITE_COLUMNS["content"] += [("adcats", "TEXT COLLATE NOCASE"), ("opid", "INTEGER"), ("edid", "INTEGER"),
                               ("wide", "TEXT")]

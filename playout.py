@@ -156,6 +156,28 @@ def addthemes(segtable, contentid, slotlen, title=""):
     return (" with " + " and ".join(x for x in (f"OP ({oplace})" if op else "", f"ED ({eplace})" if ed else "") if x))
 
 
+def addblockop(segtable, opid, slotlen, title=""):
+    """Put a program block's OP at the very start of the airing that opens the
+    block (before the show's own OP), running straight into it. Like a show's
+    OP it takes its time from the slot's commercials; if the slot has no room
+    it's left out with an error. Returns what was added, for the log."""
+    row = dbquery("SELECT type, segments FROM content WHERE id = %s", (opid,))
+    if row and row[0][0] != "op":
+        print(f"buildday: WARNING: the block's OP #{opid} is a {row[0][0]}, not an OP clip; left out")
+        return ""
+    if not row or not (row[0][1] or "").strip() or row[0][1].strip() == "autogen":
+        print(f"buildday: WARNING: the block's OP clip #{opid} is missing or has no segments; left out")
+        return ""
+    parts = [part.strip() for part in row[0][1].split(";") if part.strip()]
+    length = sum(getlen(part) for part in parts)
+    if gettablelen(segtable) + length > slotlen + FRAME:
+        print(f"buildday: ERROR: {title or 'the first show'} with the block's OP is "
+              f"{gettablelen(segtable) + length:.1f}s, longer than its {slotlen:.0f}s slot: aired without it")
+        return ""
+    segtable[0:0] = [["op", opid, part, "join"] for part in parts]
+    return f" with the block's OP (#{opid})"
+
+
 _MISSING = set()
 
 
@@ -1546,7 +1568,7 @@ def _buildday(channel, date):
     items = getdayschedule(channel, date)
     print(f"buildday: channel {channel}, {date} (week {week}, {day}): {len(items)} scheduled items")
 
-    # the plan, for the blocks' ad categories
+    # the plan, for the blocks' ad categories and OPs
     try:
         import schedule
         blocks = schedule.planrows(channel)
@@ -1608,6 +1630,12 @@ def _buildday(channel, date):
         except Exception as e:
             themed = ""
             print(f"buildday: ERROR: OP/ED for {title}: {e}")
+        block = blockat(blocks, day, seasonname, start)
+        if block and block.get("opid") and block["start"] == start:   # this airing opens its block
+            try:
+                themed += addblockop(segtable, block["opid"], gettimeslotlen(contentid), title)
+            except Exception as e:
+                print(f"buildday: ERROR: the block's OP before {title}: {e}")
         try:
             insertcom(segtable, tags, tally, slotid=contentid)
         except (TypeError, IndexError) as e:

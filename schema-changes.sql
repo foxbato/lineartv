@@ -132,6 +132,9 @@ ALTER TABLE channels ADD COLUMN IF NOT EXISTS loudtarget VARCHAR(8) NULL;
 
 -- composite filter per channel: light / strong (NULL = off)
 ALTER TABLE channels ADD COLUMN IF NOT EXISTS composite VARCHAR(8) NULL;
+-- a program block's OP (a clip of type op), run at the start of the block
+ALTER TABLE plan ADD COLUMN IF NOT EXISTS opid INT NULL;
+
 -- playlist channels: a list of clips played over and over, no slots or commercials
 ALTER TABLE channels ADD COLUMN IF NOT EXISTS kind VARCHAR(16) NULL;        -- playlist (NULL = scheduled)
 ALTER TABLE channels ADD COLUMN IF NOT EXISTS playorder VARCHAR(8) NULL;    -- shuffle (NULL = in order)
