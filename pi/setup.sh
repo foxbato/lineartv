@@ -173,6 +173,7 @@ install -m 755 "$HERE/tvchannel.sh" /usr/local/bin/tvchannel.sh
 install -d -m 755 /usr/local/share/tvchannel
 install -m 644 "$HERE/tvchannel.lua" "$HERE/colorbars.png" /usr/local/share/tvchannel/
 install -m 755 "$HERE/tvremote.py" /usr/local/bin/tvremote.py
+ln -sf /usr/local/bin/tvremote.py /usr/local/bin/tvtune         # sudo tvtune 12 | up | down
 install -m 644 "$HERE/tvdisplay.py" /usr/local/bin/tvdisplay.py
 install -m 644 "$HERE/tvremote.service" /etc/systemd/system/tvremote.service
 for g in input gpio i2c spi; do

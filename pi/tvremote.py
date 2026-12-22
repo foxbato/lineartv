@@ -243,6 +243,14 @@ def mpvsender(path=MPV_SOCKET):
     return send
 
 
+def _statestamp():
+    try:
+        st = os.stat(STATE)
+        return (st.st_mtime_ns, st.st_ino)
+    except OSError:
+        return None
+
+
 def savechannel(n):
     try:
         os.makedirs(os.path.dirname(STATE), exist_ok=True)
@@ -348,7 +356,56 @@ def learn(evdev):
     return 0
 
 
+def tvtune(argv):
+    """tvtune N | up | down: change channel from the command line. Goes the
+    remote's way (mpv's socket): the number shows on screen, the channel is
+    remembered for the next start, and a running tvremote picks it up."""
+    if len(argv) != 1 or argv[0] in ("-h", "--help"):
+        print("usage: tvtune CHANNEL | up | down", file=sys.stderr)
+        return 2
+    conf = readconf()
+    if not conf.get("SERVER"):
+        print("tvtune: set SERVER in tvchannel.conf first", file=sys.stderr)
+        return 1
+    if not os.path.exists(MPV_SOCKET):
+        print("tvtune: the player isn't running (sudo systemctl status tvchannel)", file=sys.stderr)
+        return 1
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(MPV_SOCKET)
+    except PermissionError:
+        print("tvtune: no permission for the player's socket: run it with sudo", file=sys.stderr)
+        return 1
+    except OSError as ex:
+        print(f"tvtune: can't reach the player: {ex}", file=sys.stderr)
+        return 1
+    try:
+        current = int(open(STATE).read().strip())
+    except (OSError, ValueError):
+        current = int(conf.get("CHANNEL", "1") or 1)
+    want = argv[0].lower()
+    channels = channellist(conf) if want in ("up", "down") else []
+    url = lambda n: f"http://{conf['SERVER']}:{8000 + n}/"
+    def send(cmd):                        # unlike the remote's, a failure here is an error
+        sock.sendall((json.dumps({"command": cmd}) + "\n").encode())
+    tuner = Tuner(channels, current, url, send, savechannel)
+    now = time.monotonic()
+    if want in ("up", "down"):
+        tuner.step(+1 if want == "up" else -1, now)
+    elif want.isdigit() and 1 <= int(want) <= 254:
+        tuner.tune(int(want), now)
+    else:
+        print(f"tvtune: {argv[0]!r} isn't a channel number (1-254), up or down", file=sys.stderr)
+        return 2
+    sock.close()
+    savechannel(tuner.current)
+    print(f"tvtune: channel {tuner.current}")
+    return 0
+
+
 def main(argv):
+    if os.path.basename(sys.argv[0]) == "tvtune" or (argv and argv[0] == "--tune"):
+        return tvtune(argv[1:] if argv and argv[0] == "--tune" else argv)
     try:
         import evdev
     except ImportError:
@@ -379,6 +436,7 @@ def main(argv):
     presses = Presses(loadkeys())
     print(f"tvremote: channels {' '.join(map(str, channels))}; on {current}; "
           f"{len(presses.learned)} learned buttons", flush=True)
+    seen = _statestamp()
     for ev in events(evdev):
         now = time.monotonic()
         if ev is not None:
@@ -386,6 +444,16 @@ def main(argv):
             if action:
                 tuner.press(action, now)
         tuner.tick(now)
+        stamp = _statestamp()
+        if stamp != seen:                     # tvtune changed channel: follow it
+            seen = stamp
+            try:
+                n = int(open(STATE).read().strip())
+            except (OSError, ValueError):
+                n = None
+            if n and n != tuner.current:
+                tuner.previous, tuner.current, tuner.saved = tuner.current, n, n
+                tuner.showdisplay(str(n))
 
 
 if __name__ == "__main__":
