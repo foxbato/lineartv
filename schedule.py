@@ -118,13 +118,19 @@ def contentfields(contentid):
     return f
 
 
+_KEEP = set()          # (week, day)s a generate run leaves as they are (--keep-today)
+
+
 def addsched(channel, date_or_week, startsec, fields, category, day=None):
     """Insert one schedule row. date_or_week is a date, or a week number
-    when day is given (used by generate)."""
+    when day is given (used by generate). Returns None, inserting nothing,
+    for a day a generate run is keeping."""
     if day is None:
         week, day = dateinfo(date_or_week)
     else:
         week = date_or_week
+        if (int(week), day) in _KEEP:
+            return None
     startsec = int(startsec)
     newid = getmaxid('id', 'schedule')
     dbexec("INSERT INTO schedule (id, channel, day, type, showid, seasonid, episodeid, contentid, "
@@ -550,12 +556,22 @@ def schedmovies(channel, weeks, days, blockstart, blockend, category, ctype="mov
                 ptr += int(movie[2])
 
 
-def mkschedule(channel, weeks):
+def mkschedule(channel, weeks, keep=()):
     """(Re)generate the given ISO weeks for the channel from its plan (the
     plan table), replacing everything in those weeks (edits included).
     Blocks tied to a season only go into that season's weeks. Refuses, and
     changes nothing, if the plan is empty or has overlapping blocks.
-    Returns True if it generated."""
+    keep: (week, day)s left exactly as they are, e.g. today's, whose day
+    file is already on the air. Returns True if it generated."""
+    _KEEP.clear()
+    _KEEP.update((int(w), d) for w, d in keep)
+    try:
+        return _mkschedule(channel, weeks)
+    finally:
+        _KEEP.clear()
+
+
+def _mkschedule(channel, weeks):
     channel = int(channel)
     weeks = [int(w) for w in weeks]
     blocks = planrows(channel)
@@ -570,7 +586,12 @@ def mkschedule(channel, weeks):
         return False
 
     inweeks = "week IN (" + ", ".join(["%s"] * len(weeks)) + ")"
-    dbexec(f"DELETE FROM schedule WHERE channel = %s AND {inweeks}", (channel, *weeks))
+    kept = [(w, d) for w, d in _KEEP if w in weeks]
+    spare = "".join(" AND NOT (week = %s AND day = %s)" for _ in kept)
+    dbexec(f"DELETE FROM schedule WHERE channel = %s AND {inweeks}{spare}",
+           (channel, *weeks, *[x for wd in kept for x in wd]))
+    for w, d in kept:
+        print(f"generate: keeping week {w} {d} (today) as it is")
 
     episodes = {}                          # each show's episode list + position
     rotations = {}                         # each category's turn-taking, shared by its blocks
@@ -1299,6 +1320,8 @@ def main(argv):
     p.add_argument("wend", type=int, nargs="?", help="last ISO week (wraps past 53 if smaller)")
     p.add_argument("--season", type=int, metavar="START_WEEK",
                    help="regenerate the whole season starting in this week")
+    p.add_argument("--keep-today", action="store_true",
+                   help="leave today's schedule as it is (its day file is already on the air)")
 
     p = sub.add_parser("plan", help="the channel's plan: which category airs when")
     psub = p.add_subparsers(dest="plancmd", required=True)
@@ -1402,7 +1425,8 @@ def main(argv):
             weeks = _span(a.wstart, a.wend)
         else:
             raise SystemExit("give WEEK_FROM WEEK_TO, or --season START_WEEK")
-        mkschedule(a.channel, weeks)
+        keep = [dateinfo(datetime.now().date())] if a.keep_today else []
+        mkschedule(a.channel, weeks, keep)
         return 0
     if a.cmd == "plan":
         if a.plancmd == "add":

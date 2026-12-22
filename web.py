@@ -743,7 +743,8 @@ schedule, including hand edits. The nightly job regenerates each season {S.REGEN
 <form method="post" action="/plan/{ch}/generate" class="row">
 {'<label>Season<select name="season">' + seasonopts + '</select></label><button name="how" value="season"' + confirm("Regenerate this season's schedule? Hand edits in those weeks are lost.") + '>Generate season</button><span class="dim">or</span>' if seasonopts else ''}
 <label>Weeks from<input name="wfrom" class="xs"></label><label>to<input name="wto" class="xs"></label>
-<button name="how" value="weeks"{confirm("Regenerate these weeks? Hand edits in them are lost.")}>Generate weeks</button></form></div>"""
+<button name="how" value="weeks"{confirm("Regenerate these weeks? Hand edits in them are lost.")}>Generate weeks</button>
+<label class="cb" title="Leave today's schedule exactly as it is: its day file is already on the air, and the guide stays in step with it."><input type="checkbox" name="keeptoday"> keep today's schedule</label></form></div>"""
     body = f"""<div class="crumbs"><a href="/">Channels</a> / <a href="/channel/{ch}">{ch} {e(c['name'])}</a></div>
 <h1>Plan: channel {ch}</h1>{warn}
 <p class="dim">Which category airs when. Blocks for one season only are striped. Category "infomercials" schedules infomercials. Category "movie" schedules movies; "movie:<i>name</i>" only movies in that category
@@ -809,6 +810,8 @@ def post_plan_generate(r, n):
         except SystemExit as ex:
             back(f"/plan/{n}", False, str(ex))
         args = [n, str(a), str(b)]
+    if r.has("keeptoday"):
+        args.append("--keep-today")
     jid = startjob(f"Generate channel {n} " + " ".join(args[1:]), ["schedule.py", "generate", *args],
                    backurl=f"/plan/{n}")
     raise Redirect(f"/job/{jid}")
@@ -861,7 +864,9 @@ def page_seasons(r, target):
                '<td>'
         if tgt is not None:
             edit += (f' <form method="post" action="/plan/{tgt}/generate" class="inline"><input type="hidden" name="how" value="season">'
-                     f'<input type="hidden" name="season" value="{start}"><button{confirm(f"Regenerate {nm} now? Hand edits in its weeks are lost.")}>Regenerate now</button></form>')
+                     f'<input type="hidden" name="season" value="{start}"><button{confirm(f"Regenerate {nm} now? Hand edits in its weeks are lost.")}>Regenerate now</button>'
+                     f' <label class="cb small" title="Leave today\'s schedule as it is (its day file is already on the air)">'
+                     f'<input type="checkbox" name="keeptoday"> keep today</label></form>')
         edit += "</td>"
         rows += (f'<tr><td><span class="chip" style="--h:{shue[nm]}">{e(nm)}</span> {now}</td><td>{e(S.weekranges(weeks))}</td>'
                  f'<td>{d or "-"}</td><td>{regen or "-"}</td>'
