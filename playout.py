@@ -397,7 +397,12 @@ _SCAN = {}
 # the fields (fieldmatch; the odd leftover combed frame deinterlaced), the
 # repeated ones dropped (decimate): 23.976 clean frames, spread over 59.94 by
 # fps like broadcast film. Deinterlacing such material leaves combing.
-IVTC = ['repeatfields', 'fieldmatch=order=auto:combmatch=full', 'yadif=deint=interlaced', 'decimate']
+# fps=30000/1001 after repeatfields: decimate times its output from the frame
+# rate it's told, not the frames' timestamps, and some remuxes declare 59.94
+# (fields) for frames 1/29.97 s apart: told 59.94, the picture ran at double
+# speed, jerky and ever further ahead of the sound. It changes no frames.
+IVTC = ['repeatfields', 'fps=30000/1001', 'fieldmatch=order=auto:combmatch=full', 'yadif=deint=interlaced',
+        'decimate']
 FILM_REPEATS = 0.15     # share of frames with a repeated field that means 3:2 pulldown (it's about 0.4)
 
 
