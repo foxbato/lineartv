@@ -156,7 +156,8 @@ SQLITE_COLUMNS["channels"].append(("loudtarget", "TEXT"))
 SQLITE_COLUMNS["channels"].append(("composite", "TEXT"))      # composite filter: light / strong
 SQLITE_COLUMNS["channels"].append(("scramble", "TEXT"))       # scrambled like a premium channel: sync
 SQLITE_COLUMNS["channels"] += [("kind", "TEXT"),               # playlist: plays its list over and over
-                               ("playorder", "TEXT")]          # ... shuffle, else in order
+                               ("playorder", "TEXT"),          # ... shuffle, else in order
+                               ("onceaday", "INTEGER")]        # 1: a show airs once a day if others can fill
 SQLITE_TABLES["playlist"] = ("CREATE TABLE playlist (id INTEGER PRIMARY KEY, channel INTEGER NOT NULL, "
                              "pos INTEGER NOT NULL, kind TEXT NOT NULL, ref TEXT NOT NULL)")
 SQLITE_COLUMNS["shows"].append(("composite", "TEXT"))         # a show's own: off / light / strong (NULL: channel's)
@@ -399,7 +400,7 @@ def dayschedule(channel, date):
 # ---------------------------------------------------------------------------
 CHANNELCOLS = ("number, name, enabled, rf, notes, bumperset, logo, callsign, "
                "logosecs, logopos, logosize, logomargin, audiolang, loudtarget, composite, scramble, "
-               "kind, playorder")
+               "kind, playorder, onceaday")
 
 
 def _chan(r):
@@ -408,7 +409,8 @@ def _chan(r):
             "logosecs": r[8], "logopos": r[9], "logosize": r[10], "logomargin": r[11],
             "audiolang": r[12] if len(r) > 12 else None, "loudtarget": r[13] if len(r) > 13 else None,
             "composite": r[14] if len(r) > 14 else None, "scramble": r[15] if len(r) > 15 else None,
-            "kind": r[16] if len(r) > 16 else None, "playorder": r[17] if len(r) > 17 else None}
+            "kind": r[16] if len(r) > 16 else None, "playorder": r[17] if len(r) > 17 else None,
+            "onceaday": r[18] if len(r) > 18 else None}
 
 
 # Audio language: a channel's preferred language, and a show's or item's own

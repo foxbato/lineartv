@@ -63,6 +63,8 @@ def showchannels():
             extras.append(f"composite filter: {c['composite']}")
         if c.get("scramble"):
             extras.append("SCRAMBLED")
+        if c.get("onceaday"):
+            extras.append("once a day per show")
         if c["notes"]:
             extras.append(c["notes"])
         print(f"{c['number']:>4}  {(c['name'] or '')[:20]:20} {callsign(c)[:5]:5} {'yes' if c['enabled'] else 'no':3} "
@@ -72,7 +74,7 @@ def showchannels():
 
 FIELDS = ("name", "callsign", "rf", "notes", "bumperset", "logo",
           "logosecs", "logopos", "logosize", "logomargin", "audiolang", "loudtarget", "composite", "scramble",
-          "kind", "playorder")
+          "kind", "playorder", "onceaday")
 
 
 def _checklogo(fields):
@@ -153,6 +155,11 @@ def chanedit(number, enabled=None, **fields):
         if k not in ("", "scheduled", "schedule", "playlist"):
             raise SystemExit(f"channel type: {changes['kind']!r} isn't scheduled or playlist")
         changes["kind"] = "playlist" if k == "playlist" else ""
+    if "onceaday" in changes and changes["onceaday"] is not None:
+        v = str(changes["onceaday"]).strip().lower()
+        if v not in ("on", "off", "1", "0", "yes", "no", ""):
+            raise SystemExit(f"once a day: {changes['onceaday']!r} isn't on or off")
+        changes["onceaday"] = 1 if v in ("on", "1", "yes") else 0
     if "playorder" in changes and changes["playorder"] is not None:
         o = changes["playorder"].strip().lower()
         if o not in ("", "order", "shuffle"):
@@ -257,6 +264,9 @@ def main(argv):
             p.add_argument("--type", dest="kind", choices=["scheduled", "playlist"],
                            help="playlist: just plays its list of clips over and over, no time slots or "
                                 "commercials (the list: channels.py playlist N ...)")
+            p.add_argument("--once-a-day", dest="onceaday", choices=["on", "off"],
+                           help="a show airs at most once a day, across all the channel's blocks, unless no "
+                                "other show can fill the slot (from the next schedule generated)")
             p.add_argument("--order", dest="playorder", choices=["order", "shuffle"],
                            help="a playlist channel's order: as listed (default) or shuffled")
             p.add_argument("--scramble", dest="scramble", choices=["on", "off"],

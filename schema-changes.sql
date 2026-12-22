@@ -132,6 +132,9 @@ ALTER TABLE channels ADD COLUMN IF NOT EXISTS loudtarget VARCHAR(8) NULL;
 
 -- composite filter per channel: light / strong (NULL = off)
 ALTER TABLE channels ADD COLUMN IF NOT EXISTS composite VARCHAR(8) NULL;
+-- one airing a day per show (1), across the channel's blocks, while other shows can fill the slot
+ALTER TABLE channels ADD COLUMN IF NOT EXISTS onceaday TINYINT NULL;
+
 -- a program block's OP (a clip of type op), run at the start of the block
 ALTER TABLE plan ADD COLUMN IF NOT EXISTS opid INT NULL;
 

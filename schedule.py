@@ -49,7 +49,7 @@ import sys
 from datetime import date as _date, datetime, timedelta
 
 from lineartv import (dbquery, dbexec, getmaxid, dateinfo, dayschedule, DAYNAMES,
-                      allchannels, requirechannel, hascat, catset, catlist, adtags, dashvalues)
+                      allchannels, requirechannel, hascat, catset, catlist, adtags, dashvalues, getchannel)
 
 
 # ---------------------------------------------------------------------------
@@ -414,7 +414,11 @@ def schedshows(channel, weeks, days, blockstart, blockend, category, episodes, r
     with the same category on different days (a 'prime' block per night) take
     turns from one rotation: each show gets a night before any show gets two,
     and when shows must repeat, one isn't put on the night before or after
-    (or the same night as) another airing of it if there's another choice."""
+    (or the same night as) another airing of it if there's another choice.
+
+    rotations["_onceaday"] (the channel's "one airing a day per show"): no
+    show goes on a day it already airs on, in any block, while another show
+    fits the slot; rotations["_aired"] keeps each show's (week, day)s."""
     # a show can have several categories ("kids, cartoon"): it can fill a block for any of them
     allshows = [tuple(r[:5]) for r in dbquery("SELECT id, title, timeslotlen, serial, seasonlock, category "
                                               "FROM shows") if hascat(r[5], category)]
@@ -426,6 +430,9 @@ def schedshows(channel, weeks, days, blockstart, blockend, category, episodes, r
     unused = rot["unused"]                 # shared with the category's other blocks
     near = _neardays(days)
     mine = {DAYNAMES.index(d) for d in days if d in DAYNAMES}
+    once = bool(rotations is not None and rotations.get("_onceaday"))
+    aired = rotations.setdefault("_aired", {}) if rotations is not None else {}
+    cells = {(int(w), d) for w in weeks for d in mine}        # the days this block airs on
     last = None
     slots = []
     ptr = blockstart
@@ -440,10 +447,22 @@ def schedshows(channel, weeks, days, blockstart, blockend, category, episodes, r
         if not fits:
             print(f"generate: no '{category}' show fits {remain // 60} min left at {fmt(ptr)}")
             break
+        if once:
+            # not on a day it already airs on (any block), while another show fits:
+            # first from the rotation, then any show that fits even if it's had its turn
+            fresh = [sh for sh in fits if not (aired.get(sh[0], set()) & cells)]
+            if not fresh:
+                fresh = [sh for sh in allshows if int(sh[2]) <= remain and not (aired.get(sh[0], set()) & cells)]
+            if fresh:
+                fits = fresh
+            else:
+                print(f"generate: {fmt(ptr)} on {fmtdays(days)}: every '{category}' show that fits already airs "
+                      f"that day, so one repeats")
         # not on this block's nights, or the nights either side, if another can go here
         spaced = [sh for sh in fits if not (rot["days"].get(sh[0], set()) & near)]
         show = random.choice(spaced or fits)
-        unused.remove(show)
+        if show in unused:
+            unused.remove(show)
         if show[0] not in episodes:
             episodes[show[0]] = [pickepisodes(show, category), 0]
         if not episodes[show[0]][0]:
@@ -452,6 +471,7 @@ def schedshows(channel, weeks, days, blockstart, blockend, category, episodes, r
             continue
         slots.append((ptr, show))
         rot["days"].setdefault(show[0], set()).update(mine)
+        aired.setdefault(show[0], set()).update(cells)
         last = show
         ptr += int(show[2])
     return slots
@@ -554,6 +574,8 @@ def mkschedule(channel, weeks):
 
     episodes = {}                          # each show's episode list + position
     rotations = {}                         # each category's turn-taking, shared by its blocks
+    chan = getchannel(channel) or {}
+    rotations["_onceaday"] = bool(chan.get("onceaday"))     # one airing a day per show, across blocks
     layout = []                            # (weeks, days, start, show, category) per show slot
     for b in blocks:
         bweeks = weeks

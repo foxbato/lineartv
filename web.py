@@ -490,6 +490,7 @@ def page_channel(r, n):
 <label title="Scrambles the whole channel like an old premium cable channel without its box: torn, rolling picture with colour mostly gone, muffled sound under a sync buzz. Takes effect on the next day built.">Scrambled<select name="scramble">{"".join(f'<option value="{k}"{" selected" if (c.get("scramble") or "off") == k else ""}>{e(v)}</option>' for k, v in L.SCRAMBLE_STYLES.items())}</select></label>
 <label title="Scheduled: the plan and schedule, with commercials in the breaks. Playlist: just plays its list of clips (below) over and over, no time slots or commercials.">Channel type<select name="kind">{"".join(f'<option value="{k}"{" selected" if (c.get("kind") or "") == k else ""}>{v}</option>' for k, v in (("", "scheduled"), ("playlist", "playlist")))}</select></label>
 <label title="A playlist channel's order: as listed, or shuffled (reshuffled every time the list comes round).">Playlist order<select name="playorder">{"".join(f'<option value="{k}"{" selected" if PL.playorder(c) == k else ""}>{v}</option>' for k, v in PL.ORDERS.items())}</select></label>
+<label class="cb" title="When the schedule is generated, a show airs at most once a day across all of this channel's blocks, unless no other show can fill the slot. Takes effect from the next schedule generated."><input type="checkbox" name="onceaday" {'checked' if c.get('onceaday') else ''}> one airing a day per show</label>
 <label class="cb"><input type="checkbox" name="enabled" {'checked' if c['enabled'] else ''}> on the air</label>
 <button class="go">Save</button></form>
 <p class="dim small">Switching a channel off or on takes effect within a minute; the nightly build and the guide skip channels that are off.</p></div>{langdatalist()}
@@ -639,7 +640,8 @@ def post_channel_edit(r, n):
                       rf=r.f("rf"), notes=r.f("notes"), bumperset=r.f("bumperset"),
                       audiolang=r.f("audiolang").strip(), loudtarget=r.f("loudtarget").strip(),
                       composite=r.f("composite").strip() or "off", scramble=r.f("scramble").strip() or "off",
-                      kind=r.f("kind").strip(), playorder=r.f("playorder").strip() or "order")
+                      kind=r.f("kind").strip(), playorder=r.f("playorder").strip() or "order",
+                      onceaday="on" if r.has("onceaday") else "off")
     back(f"/channel/{n}", ok, out)
 
 
