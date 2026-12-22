@@ -13,16 +13,31 @@
 --   stream  the channel's address
 --   bars    the image shown meanwhile
 --   retry   seconds between checks (default 5)
+--   start   seconds a channel has to start playing before it gets the bars (default 8)
+--   stall   seconds the picture may stand still before the bars (default 10)
+--
+-- A channel the server knows but isn't airing accepts the connection and then
+-- sends nothing, so mpv never reports an error: without the start and stall
+-- watchdogs the last picture would just freeze.
 
 local stream = mp.get_opt("tvchannel-stream")
 local bars = mp.get_opt("tvchannel-bars")
 local every = tonumber(mp.get_opt("tvchannel-retry") or "") or 5
+local startwait = tonumber(mp.get_opt("tvchannel-start") or "") or 8
+local stallwait = tonumber(mp.get_opt("tvchannel-stall") or "") or 10
+local MINBYTES = 50000  -- a check counts the stream as back once this much arrives in 3 s
 
 local showing = nil     -- "stream" or "bars": what mpv was last told to play
 local checking = false
+local loadedat = 0      -- when the stream was last loaded
+local lastpos = nil     -- its playback position, and when that last moved
+local movedat = nil
 
 local function load(what)
     showing = what
+    if what == "stream" then
+        loadedat, lastpos, movedat = mp.get_time(), nil, nil
+    end
     mp.commandv("loadfile", what == "stream" and stream or bars, "replace")
 end
 
@@ -31,9 +46,10 @@ local function back()
     load("stream")
 end
 
--- Is the server sending? For http, ask with curl (any 2xx answer counts; it
--- stops after 3 s since the stream never ends), so a server that's still down
--- doesn't make the bars blink. Anything else is simply tried again.
+-- Is the server sending? For http, ask with curl for 3 s (the stream never
+-- ends): it's back when the answer is 2xx and video data actually arrived (a
+-- channel that isn't airing answers but sends nothing), so a server that's
+-- still down doesn't make the bars blink. Anything else is simply tried again.
 local function check()
     if showing ~= "bars" or checking then
         return
@@ -45,7 +61,7 @@ local function check()
     checking = true
     mp.command_native_async({
         name = "subprocess",
-        args = {"curl", "-s", "-o", "/dev/null", "-m", "3", "-w", "%{http_code}", stream},
+        args = {"curl", "-s", "-o", "/dev/null", "-m", "3", "-w", "%{http_code} %{size_download}", stream},
         playback_only = false,
         capture_stdout = true,
         capture_stderr = true,
@@ -54,8 +70,9 @@ local function check()
         if showing ~= "bars" then
             return
         end
-        local code = (result and result.stdout) or ""
-        if code:match("^2%d%d") then
+        local out = (result and result.stdout) or ""
+        local code, got = out:match("^(%d+) (%d+)")
+        if code and code:match("^2%d%d") and tonumber(got) >= MINBYTES then
             back()
         elseif result and result.error_string == "init" then
             back()              -- curl couldn't be started: just try the stream
@@ -103,6 +120,27 @@ mp.register_script_message("tvchannel-tune", function(url)
     if url and url ~= "" then
         stream = url
         load("stream")
+    end
+end)
+
+-- the watchdogs: a channel that doesn't start, or a picture that stops moving
+mp.observe_property("time-pos", "number", function(_, pos)
+    if showing == "stream" and pos and pos ~= lastpos then
+        lastpos, movedat = pos, mp.get_time()
+    end
+end)
+
+mp.add_periodic_timer(1, function()
+    if showing ~= "stream" then
+        return
+    end
+    local now = mp.get_time()
+    if movedat == nil and now - loadedat >= startwait then
+        mp.msg.warn("tvchannel: the channel hasn't started after " .. startwait .. " s; colour bars until it's sending")
+        load("bars")
+    elseif movedat ~= nil and now - movedat >= stallwait then
+        mp.msg.warn("tvchannel: the picture stopped for " .. stallwait .. " s; colour bars until it's back")
+        load("bars")
     end
 end)
 
