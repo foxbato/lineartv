@@ -58,15 +58,30 @@ def readconf():
     for path in CONF_PATHS:
         if os.path.isfile(path):
             for line in open(path, encoding="utf-8", errors="replace"):
-                m = re.match(r"\s*([A-Z_]+)=(.*)$", line.strip().replace("\r", ""))
+                m = re.match(r"\s*([A-Z_][A-Z0-9_]*)=(.*)$", line.strip().replace("\r", ""))
                 if m:
                     conf[m.group(1)] = m.group(2).strip().strip("\"'")
             break
     return conf
 
 
+def mapped(conf):
+    """Channels with an address of their own in tvchannel.conf (CH_50=URL)."""
+    return sorted(int(k[3:]) for k, v in conf.items() if re.fullmatch(r"CH_\d+", k) and v)
+
+
+def streamurl(conf, n):
+    """Where channel n plays from: its own CH_n address, else the server's
+    port 8000+n. A udp address gets a receive timeout, as tvchannel.sh gives it."""
+    url = conf.get(f"CH_{n}") or (f"http://{conf['SERVER']}:{8000 + n}/" if conf.get("SERVER") else "")
+    if url.startswith("udp://") and "timeout=" not in url:
+        url += ("&" if "?" in url else "?") + "timeout=10000000"
+    return url
+
+
 def channellist(conf):
-    """The channels CH+/CH- step through, in order."""
+    """The channels CH+/CH- step through, in order: CHANNELS if it's set, else
+    the server's lineup plus any channels with their own address."""
     want = [int(n) for n in re.findall(r"\d+", conf.get("CHANNELS", ""))]
     if not want and conf.get("SERVER"):
         try:
@@ -74,7 +89,9 @@ def channellist(conf):
             with urllib.request.urlopen(url, timeout=5) as r:
                 want = [int(float(c["GuideNumber"])) for c in json.load(r)]
         except (OSError, ValueError, KeyError, TypeError):
-            want = []
+            want = [int(conf.get("CHANNEL", "1") or 1)] if mapped(conf) else []   # lineup unreachable
+    if not conf.get("CHANNELS", "").strip():
+        want += mapped(conf)
     if not want:
         want = [int(conf.get("CHANNEL", "1") or 1)]
     return sorted(set(n for n in want if 1 <= n <= 254))
@@ -364,8 +381,8 @@ def tvtune(argv):
         print("usage: tvtune CHANNEL | up | down", file=sys.stderr)
         return 2
     conf = readconf()
-    if not conf.get("SERVER"):
-        print("tvtune: set SERVER in tvchannel.conf first", file=sys.stderr)
+    if not conf.get("SERVER") and not mapped(conf):
+        print("tvtune: set SERVER (or CH_N addresses) in tvchannel.conf first", file=sys.stderr)
         return 1
     if not os.path.exists(MPV_SOCKET):
         print("tvtune: the player isn't running (sudo systemctl status tvchannel)", file=sys.stderr)
@@ -385,7 +402,11 @@ def tvtune(argv):
         current = int(conf.get("CHANNEL", "1") or 1)
     want = argv[0].lower()
     channels = channellist(conf) if want in ("up", "down") else []
-    url = lambda n: f"http://{conf['SERVER']}:{8000 + n}/"
+    url = lambda n: streamurl(conf, n)
+    if want.isdigit() and not url(int(want)):
+        print(f"tvtune: channel {want} has no address (no SERVER, no CH_{want})", file=sys.stderr)
+        return 1
+
     def send(cmd):                        # unlike the remote's, a failure here is an error
         sock.sendall((json.dumps({"command": cmd}) + "\n").encode())
     tuner = Tuner(channels, current, url, send, savechannel)
@@ -414,8 +435,9 @@ def main(argv):
     if "--learn" in argv:
         return learn(evdev)
     conf = readconf()
-    if not conf.get("SERVER"):
-        print("tvremote: set SERVER in tvchannel.conf to change channels with the remote", flush=True)
+    if not conf.get("SERVER") and not mapped(conf):
+        print("tvremote: set SERVER (or CH_N addresses) in tvchannel.conf to change channels with the remote",
+              flush=True)
         while True:
             time.sleep(3600)
     channels = channellist(conf)
@@ -423,7 +445,7 @@ def main(argv):
         current = int(open(STATE).read().strip())
     except (OSError, ValueError):
         current = int(conf.get("CHANNEL", "1") or 1)
-    url = lambda n: f"http://{conf['SERVER']}:{8000 + n}/"
+    url = lambda n: streamurl(conf, n)
     display = None
     try:
         import tvdisplay

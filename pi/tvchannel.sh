@@ -84,6 +84,10 @@ if [ -z "$STREAM" ] && [ -r "$LAST" ]; then
     n="$(tr -dc '0-9' < "$LAST")"
     [ -n "$n" ] && [ "$n" -ge 1 ] && [ "$n" -le 254 ] && CHANNEL="$n"
 fi
+MAPVAR="CH_${CHANNEL}"
+if [ -z "$STREAM" ] && [ -n "${!MAPVAR:-}" ]; then
+    STREAM="${!MAPVAR}"                   # this channel has an address of its own
+fi
 if [ -z "$STREAM" ]; then
     if [ -z "$SERVER" ]; then
         echo "tvchannel: set SERVER (or STREAM) in $CONF" >&2
