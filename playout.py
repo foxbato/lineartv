@@ -1164,6 +1164,43 @@ def mkblack(outputfile, length):
 _WIDE = {}            # content id -> how its pictures wider than 4:3 are fitted (per build)
 
 
+# Playlist channels keep their encoded clips between builds (chNNN/cache):
+# the same clips air every day, so a build hard-links the ones it has instead
+# of encoding them again. A clip's name there is a hash of everything that
+# shapes its encode, so a change to any of it makes a new one; ones unused
+# for CLIPCACHE_DAYS are deleted at the end of each build.
+CLIPCACHE_DAYS = 7
+CLIPCACHE_VERSION = 1
+_CLIPCACHE = {"dir": None, "hits": 0, "made": 0}
+
+
+def clipcachekey(seg, key, clipinfo, wide):
+    import hashlib
+    path = clipinfo[1]
+    try:
+        st = os.stat(path)
+        ident = (path, st.st_size, int(st.st_mtime))
+    except OSError:
+        return None
+    what = (CLIPCACHE_VERSION, VIDEO_ENCODER, ident, key[1:], tuple(clipinfo[2:8]), wide, _SCRAMBLE["style"],
+            SD_COLOR, tuple(SD_COLOR_TAGS))
+    return hashlib.sha1(repr(what).encode()).hexdigest()
+
+
+def pruneclipcache(cachedir, days=CLIPCACHE_DAYS):
+    """Delete cached clips not used for `days` (and stale temporary names)."""
+    cutoff = time.time() - days * 86400
+    gone = 0
+    for f in glob.glob(os.path.join(cachedir, "*")):
+        try:
+            if f.endswith(".part") or os.stat(f).st_mtime < cutoff:
+                os.remove(f)
+                gone += 1
+        except OSError:
+            pass
+    return gone
+
+
 def mkclips(channel, day, timeslot, segtable, reuse=None, logos=None):
     """Cut every entry of segtable into chNNN/temp/DAY-TIMESLOT-segment-NNNN.ts.
 
@@ -1223,6 +1260,26 @@ def mkclips(channel, day, timeslot, segtable, reuse=None, logos=None):
         if not sourcepath or not os.path.isfile(sourcepath):
             print(f"mkclips: ERROR: {seg[0]} #{seg[1]}: file missing ({sourcepath}); left out")
             continue
+        if seg[1] not in _WIDE:
+            _WIDE[seg[1]] = widemode(seg[1])
+        cached = None
+        if _CLIPCACHE["dir"]:
+            ck = clipcachekey(seg, key, clipinfo, _WIDE[seg[1]])
+            cached = os.path.join(_CLIPCACHE["dir"], ck + ".ts") if ck else None
+            if cached and os.path.exists(cached):
+                try:
+                    os.link(cached, outputfile)
+                except OSError:
+                    shutil.copyfile(cached, outputfile)
+                try:
+                    os.utime(cached)                     # used: kept another CLIPCACHE_DAYS
+                except OSError:
+                    pass
+                _CLIPCACHE["hits"] += 1
+                made.append(outputfile)
+                if reuse is not None:
+                    reuse[key] = outputfile
+                continue
         starttime, endtime = seg[2].replace(" ", "").split("-")
         oset = clipinfo[2] or 0
         nr = clipinfo[3] or 0
@@ -1230,13 +1287,18 @@ def mkclips(channel, day, timeslot, segtable, reuse=None, logos=None):
         croph = clipinfo[5] or 0
         cropx = clipinfo[6] or 0
         cropy = clipinfo[7] or 0
-        if seg[1] not in _WIDE:
-            _WIDE[seg[1]] = widemode(seg[1])
         if mkpart(sourcepath, outputfile, starttime, endtime, oset, nr, cropw, croph, cropx, cropy, logo,
                   _WIDE[seg[1]], audio, gain):
             made.append(outputfile)
             if reuse is not None:
                 reuse[key] = outputfile
+            if cached:                                   # kept for the next build
+                try:
+                    os.link(outputfile, cached + ".part")
+                    os.replace(cached + ".part", cached)
+                    _CLIPCACHE["made"] += 1
+                except OSError as ex:
+                    print(f"mkclips: note: couldn't keep {os.path.basename(outputfile)} in the clip cache: {ex}")
     return made
 
 
@@ -1528,6 +1590,7 @@ def _buildday(channel, date):
     Gaps are measured from what was actually cut, so the day stays on time
     to within a frame. Writes chNNN/<day>.ts. Returns True on success.
     """
+    _CLIPCACHE["dir"] = None                     # only a playlist build turns it on
     _ALANG.clear()                       # audio choices are read fresh for each build
     try:
         windows = adwindows()
@@ -1671,18 +1734,25 @@ def buildplaylistday(channel, date, chan, day, logo):
         print("buildday: ERROR: the playlist has nothing playable (empty list, or its files are missing)")
         return False
     pos, reuse = 0.0, {}
+    cachedir = MEDIA_ROOT + "/ch" + chanstr(channel) + "/cache"
+    os.makedirs(cachedir, exist_ok=True)
+    _CLIPCACHE.update(dir=cachedir, hits=0, made=0)
     for i, a in enumerate(plan):
         c = a["clip"]
         want = a["start"] + a["length"] - pos          # to where this clip should end, from what's cut
         if want < FRAME / 2:
             continue
         cid = c["id"] if c["kind"] == "content" else virtualid(c["path"])
-        segtable = [["show" if c["kind"] == "content" else "clip", cid, f"{lo:.3f}-{hi:.3f}"]
-                    for lo, hi in playlist.slice_parts(c["parts"], a["offset"], want)]
+        whole = a["offset"] < 1e-6 and abs(a["length"] - c["length"]) < 1e-6 and i < len(plan) - 1
+        # a whole clip is cut at its own parts, the same every day, so its cached
+        # copy is used; only the day's last clip is fitted to midnight
+        parts = c["parts"] if whole else playlist.slice_parts(c["parts"], a["offset"], want)
+        segtable = [["show" if c["kind"] == "content" else "clip", cid, f"{lo:.3f}-{hi:.3f}"] for lo, hi in parts]
         logos = {}
         if logo and a["length"] >= logo["secs"] + 10:
+            # the same spot every time this clip airs, so its cached copy stays good
             spot = picklogo([["show"] + seg[1:] for seg in segtable], logo["secs"],   # folder clips too
-                            random.Random(f"{channel}/{date}/{a['start']:.3f}"))
+                            random.Random(f"{channel}/{c['key']}/{segtable[0][2]}"))
             logos = {k: dict(logo, at=at) for k, at in spot.items()}
         made = mkclips(channel, day, f"p{i:05d}", segtable, reuse, logos)
         pos += sum(cliplen(f) for f in made)
@@ -1692,8 +1762,11 @@ def buildplaylistday(channel, date, chan, day, logo):
     if DAYSECONDS - pos > FRAME / 2:                   # a missing file: black to midnight
         made = mkclips(channel, day, "p99999", planblack(DAYSECONDS - pos), reuse)
         pos += sum(cliplen(f) for f in made)
-    print(f"buildday: cut {pos:.3f}s (target {DAYSECONDS}s); reused {reuse.get('_count', 0)} "
-          f"repeated clips instead of cutting them again; joining")
+    gone = pruneclipcache(cachedir)
+    print(f"buildday: cut {pos:.3f}s (target {DAYSECONDS}s); {_CLIPCACHE['hits']} clips from the clip cache, "
+          f"{_CLIPCACHE['made']} encoded and kept, {reuse.get('_count', 0)} repeats linked"
+          + (f"; {gone} unused cached clips deleted" if gone else "") + "; joining")
+    _CLIPCACHE["dir"] = None
     return mkstream(channel, day, cleanup=True)
 
 
