@@ -1237,6 +1237,8 @@ def mkclips(channel, day, timeslot, segtable, reuse=None, logos=None):
                 made.append(outputfile)
                 if reuse is not None:
                     reuse[key] = outputfile
+            else:
+                _dropfailed(outputfile, f"{seg[2]} of black")
             continue
         logo = logos.get(clipnum)
         audio = audiochoice(channel, seg[1])
@@ -1312,7 +1314,22 @@ def mkclips(channel, day, timeslot, segtable, reuse=None, logos=None):
                     _CLIPCACHE["made"] += 1
                 except OSError as ex:
                     print(f"mkclips: note: couldn't keep {os.path.basename(outputfile)} in the clip cache: {ex}")
+        else:
+            _dropfailed(outputfile, f"{seg[0]} #{seg[1]} {seg[2]} ({os.path.basename(sourcepath)})")
     return made
+
+
+def _dropfailed(outputfile, what):
+    """A cut that failed may leave a half-written file; the join picks up every
+    clip in the temp folder, and ffmpeg's concat stops at a broken one, so it
+    goes. The slot's time is filled with filler instead."""
+    try:
+        os.remove(outputfile)
+    except FileNotFoundError:
+        pass
+    except OSError as ex:
+        print(f"mkclips: WARNING: couldn't remove the failed {os.path.basename(outputfile)}: {ex}")
+    print(f"mkclips: ERROR: {what} couldn't be cut; left out (filler takes its time)", flush=True)
 
 
 _CLIPLEN = {}
@@ -1353,14 +1370,21 @@ def create_ffmpeg_list(directory, output_filename, pattern, durations=False):
     With durations=True each file's exact length (from its frame count) is
     written too, so the join places every clip exactly end to end."""
     files = sorted(glob.glob(os.path.join(directory, pattern)))
+    count = 0
     with open(output_filename, 'w') as f:
         for file_path in files:
+            if durations:
+                length = cliplen(file_path)
+                if not length:                     # broken or empty: concat would stop here
+                    print(f"mkstream: WARNING: {os.path.basename(file_path)} has no frames; left out of the join")
+                    continue
             # concat format: single quotes, and a ' inside the path becomes '\''
             absolute_path = os.path.abspath(file_path).replace("'", "'\\''")
             f.write(f"file '{absolute_path}'\n")
             if durations:
-                f.write(f"duration {cliplen(file_path):.6f}\n")
-    return len(files)
+                f.write(f"duration {length:.6f}\n")
+            count += 1
+    return count
 
 
 def mkstream(channel, day, cleanup=False):
