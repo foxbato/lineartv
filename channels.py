@@ -65,6 +65,8 @@ def showchannels():
             extras.append("SCRAMBLED")
         if c.get("onceaday"):
             extras.append("once a day per show")
+        if c.get("newsdir"):
+            extras.append(f"news from {c['newsdir']}")
         if c["notes"]:
             extras.append(c["notes"])
         print(f"{c['number']:>4}  {(c['name'] or '')[:20]:20} {callsign(c)[:5]:5} {'yes' if c['enabled'] else 'no':3} "
@@ -74,7 +76,7 @@ def showchannels():
 
 FIELDS = ("name", "callsign", "rf", "notes", "bumperset", "logo",
           "logosecs", "logopos", "logosize", "logomargin", "audiolang", "loudtarget", "composite", "scramble",
-          "kind", "playorder", "onceaday")
+          "kind", "playorder", "onceaday", "newsdir", "newsmaxage")
 
 
 def _checklogo(fields):
@@ -155,6 +157,23 @@ def chanedit(number, enabled=None, **fields):
         if k not in ("", "scheduled", "schedule", "playlist"):
             raise SystemExit(f"channel type: {changes['kind']!r} isn't scheduled or playlist")
         changes["kind"] = "playlist" if k == "playlist" else ""
+    if "newsdir" in changes and changes["newsdir"] is not None:
+        d = changes["newsdir"].strip()
+        if d and not os.path.isdir(os.path.expanduser(d)):
+            raise SystemExit(f"news folder: {d} isn't a folder")
+        changes["newsdir"] = os.path.abspath(os.path.expanduser(d)) if d else ""
+    if "newsmaxage" in changes and changes["newsmaxage"] is not None:
+        v = str(changes["newsmaxage"]).strip()
+        if v == "":
+            changes["newsmaxage"] = 0
+        else:
+            try:
+                h = int(v)
+            except ValueError:
+                raise SystemExit(f"news max age: {v!r} isn't a number of hours")
+            if not 1 <= h <= 720:
+                raise SystemExit("news max age: between 1 and 720 hours")
+            changes["newsmaxage"] = h
     if "onceaday" in changes and changes["onceaday"] is not None:
         v = str(changes["onceaday"]).strip().lower()
         if v not in ("on", "off", "1", "0", "yes", "no", ""):
@@ -264,6 +283,12 @@ def main(argv):
             p.add_argument("--type", dest="kind", choices=["scheduled", "playlist"],
                            help="playlist: just plays its list of clips over and over, no time slots or "
                                 "commercials (the list: channels.py playlist N ...)")
+            p.add_argument("--news-dir", dest="newsdir", metavar="FOLDER",
+                           help="the folder a bot writes newscasts to; the newest plays in the news slots at the "
+                                "end of blocks that have one (\"\" for none)")
+            p.add_argument("--news-max-age", dest="newsmaxage", metavar="HOURS",
+                           help="a newscast older than this isn't used; the slot's commercials play instead "
+                                "(default 24)")
             p.add_argument("--once-a-day", dest="onceaday", choices=["on", "off"],
                            help="a show airs at most once a day, across all the channel's blocks, unless no "
                                 "other show can fill the slot (from the next schedule generated)")

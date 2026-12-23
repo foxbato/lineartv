@@ -141,7 +141,8 @@ SQLITE_COLUMNS = {
     "shows": [("tvmazeid", "INTEGER"), ("tmdbid", "INTEGER"), ("metasource", "TEXT"),
               ("adcats", "TEXT COLLATE NOCASE"), ("cutwide", "INTEGER"), ("blacklevel", "INTEGER"), ("opid", "INTEGER"),
               ("edid", "INTEGER"), ("opplace", "TEXT"), ("edplace", "TEXT")],
-    "plan": [("adcats", "TEXT COLLATE NOCASE"), ("opid", "INTEGER")],     # opid: the block's OP
+    "plan": [("adcats", "TEXT COLLATE NOCASE"), ("opid", "INTEGER"),      # opid: the block's OP
+             ("news", "INTEGER")],                                        # news slot at its end, seconds
 }
 SQLITE_COLUMNS["content"] += [("adcats", "TEXT COLLATE NOCASE"), ("opid", "INTEGER"), ("edid", "INTEGER"),
                               ("wide", "TEXT")]
@@ -157,7 +158,9 @@ SQLITE_COLUMNS["channels"].append(("composite", "TEXT"))      # composite filter
 SQLITE_COLUMNS["channels"].append(("scramble", "TEXT"))       # scrambled like a premium channel: sync
 SQLITE_COLUMNS["channels"] += [("kind", "TEXT"),               # playlist: plays its list over and over
                                ("playorder", "TEXT"),          # ... shuffle, else in order
-                               ("onceaday", "INTEGER")]        # 1: a show airs once a day if others can fill
+                               ("onceaday", "INTEGER"),        # 1: a show airs once a day if others can fill
+                               ("newsdir", "TEXT"),            # folder a bot writes newscasts to
+                               ("newsmaxage", "INTEGER")]      # hours a newscast stays usable (default 24)
 SQLITE_TABLES["playlist"] = ("CREATE TABLE playlist (id INTEGER PRIMARY KEY, channel INTEGER NOT NULL, "
                              "pos INTEGER NOT NULL, kind TEXT NOT NULL, ref TEXT NOT NULL)")
 SQLITE_COLUMNS["shows"].append(("composite", "TEXT"))         # a show's own: off / light / strong (NULL: channel's)
@@ -400,7 +403,7 @@ def dayschedule(channel, date):
 # ---------------------------------------------------------------------------
 CHANNELCOLS = ("number, name, enabled, rf, notes, bumperset, logo, callsign, "
                "logosecs, logopos, logosize, logomargin, audiolang, loudtarget, composite, scramble, "
-               "kind, playorder, onceaday")
+               "kind, playorder, onceaday, newsdir, newsmaxage")
 
 
 def _chan(r):
@@ -410,7 +413,8 @@ def _chan(r):
             "audiolang": r[12] if len(r) > 12 else None, "loudtarget": r[13] if len(r) > 13 else None,
             "composite": r[14] if len(r) > 14 else None, "scramble": r[15] if len(r) > 15 else None,
             "kind": r[16] if len(r) > 16 else None, "playorder": r[17] if len(r) > 17 else None,
-            "onceaday": r[18] if len(r) > 18 else None}
+            "onceaday": r[18] if len(r) > 18 else None, "newsdir": r[19] if len(r) > 19 else None,
+            "newsmaxage": r[20] if len(r) > 20 else None}
 
 
 # Audio language: a channel's preferred language, and a show's or item's own
@@ -561,6 +565,20 @@ def showcomposite(value):
     if v in COMPOSITE_LEVELS:
         return v
     raise ValueError(f"composite filter: {value!r} isn't channel, off, light or strong")
+
+
+# News inserts: a block can end with a news slot (plan.news, seconds); at air
+# time the channel's newest newscast (from its newsdir) plays there, else the
+# commercials built into the slot do (see playout's newsslots/latestnews).
+NEWS_SECS = 90
+NEWS_MAX_HOURS = 24
+
+
+def newsmaxage(chan):
+    try:
+        return int((chan or {}).get("newsmaxage") or NEWS_MAX_HOURS)
+    except (TypeError, ValueError):
+        return NEWS_MAX_HOURS
 
 
 LOUD_TARGET = -24.0          # LUFS: ATSC A/85, US broadcast loudness

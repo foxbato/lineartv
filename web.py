@@ -490,12 +490,14 @@ def page_channel(r, n):
 <label title="Scrambles the whole channel like an old premium cable channel without its box: torn, rolling picture with colour mostly gone, muffled sound under a sync buzz. Takes effect on the next day built.">Scrambled<select name="scramble">{"".join(f'<option value="{k}"{" selected" if (c.get("scramble") or "off") == k else ""}>{e(v)}</option>' for k, v in L.SCRAMBLE_STYLES.items())}</select></label>
 <label title="Scheduled: the plan and schedule, with commercials in the breaks. Playlist: just plays its list of clips (below) over and over, no time slots or commercials.">Channel type<select name="kind">{"".join(f'<option value="{k}"{" selected" if (c.get("kind") or "") == k else ""}>{v}</option>' for k, v in (("", "scheduled"), ("playlist", "playlist")))}</select></label>
 <label title="A playlist channel's order: as listed, or shuffled (reshuffled every time the list comes round).">Playlist order<select name="playorder">{"".join(f'<option value="{k}"{" selected" if PL.playorder(c) == k else ""}>{v}</option>' for k, v in PL.ORDERS.items())}</select></label>
+<label title="The folder a bot writes newscasts to. The newest plays in the news slots at the end of blocks that have one (set on the Plan page). Empty: none.">News folder<span class="row" style="gap:6px"><input name="newsdir" class="l" value="{e(r.q("pick") if r.q("picknews") else (c.get("newsdir") or ""))}" placeholder="none"><a class="btn" href="/browse?dirs=1&back={q(f'/channel/{c["number"]}?picknews=1')}">Browse…</a></span></label>
+<label title="A newscast older than this isn't used: the slot's commercials play instead.">News max age (hours)<input name="newsmaxage" class="xs" value="{c.get('newsmaxage') or ''}" placeholder="{L.NEWS_MAX_HOURS}"></label>
 <label class="cb" title="When the schedule is generated, a show airs at most once a day across all of this channel's blocks, unless no other show can fill the slot. Takes effect from the next schedule generated."><input type="checkbox" name="onceaday" {'checked' if c.get('onceaday') else ''}> one airing a day per show</label>
 <label class="cb"><input type="checkbox" name="enabled" {'checked' if c['enabled'] else ''}> on the air</label>
 <button class="go">Save</button></form>
 <p class="dim small">Switching a channel off or on takes effect within a minute; the nightly build and the guide skip channels that are off.</p></div>{langdatalist()}
 {playlistpanel(c, r.q("pick") if r.q("pickfolder") else "")}
-{logopanel(c, "" if r.q("pickfolder") else r.q("pick"))}
+{logopanel(c, "" if (r.q("pickfolder") or r.q("picknews")) else r.q("pick"))}
 <h2>Remove</h2><div class="panel"><form method="post" action="/channel/{c['number']}/remove" class="row">
 <span>This channel has {e(have)}.</span>
 <label class="cb"><input type="checkbox" name="purge"> also delete its plan, schedule and own seasons</label>
@@ -641,7 +643,8 @@ def post_channel_edit(r, n):
                       audiolang=r.f("audiolang").strip(), loudtarget=r.f("loudtarget").strip(),
                       composite=r.f("composite").strip() or "off", scramble=r.f("scramble").strip() or "off",
                       kind=r.f("kind").strip(), playorder=r.f("playorder").strip() or "order",
-                      onceaday="on" if r.has("onceaday") else "off")
+                      onceaday="on" if r.has("onceaday") else "off",
+                      newsdir=r.f("newsdir").strip(), newsmaxage=r.f("newsmaxage").strip())
     back(f"/channel/{n}", ok, out)
 
 
@@ -719,11 +722,12 @@ def page_plan(r, n):
 <td><input name="category" class="m" list="cats" form="{fid}" value="{e(b['category'])}"></td>
 <td><input name="adcats" class="s" list="fcats" form="{fid}" value="{e(b['adcats'])}" placeholder="any"></td>
 <td>{themeselect("opid", "op", b.get("opid")).replace('<select name="opid">', f'<select name="opid" form="{fid}">')}</td>
+<td><input name="news" class="xs" form="{fid}" value="{b.get('news') or ''}" placeholder="none" title="Seconds of news at the end of the block (90 is usual); empty for none"></td>
 <td>{seasonselect(snames, b['season'], fid)}</td>
 <td style="white-space:nowrap"><form id="{fid}" method="post" action="/plan/{ch}/edit/{b['id']}" class="inline"><button>Save</button></form>
 <form method="post" action="/plan/{ch}/remove/{b['id']}" class="inline"><button class="danger"{confirm(f"Remove block #{b['id']} ({b['category']})?")}>Remove</button></form></td></tr>"""
     if not rows:
-        rows = '<tr><td colspan="8" class="dim">No blocks yet: everything airs filler. Add one below.</td></tr>'
+        rows = '<tr><td colspan="9" class="dim">No blocks yet: everything airs filler. Add one below.</td></tr>'
     warn = ""
     for a, b, days in clashes:
         warn += (f'<li>#{a["id"]} and #{b["id"]} overlap on {e(S.fmtdays(days))} '
@@ -750,12 +754,15 @@ schedule, including hand edits. The nightly job regenerates each season {S.REGEN
 <p class="dim">Which category airs when. Blocks for one season only are striped. Category "infomercials" schedules infomercials. Category "movie" schedules movies; "movie:<i>name</i>" only movies in that category
 (tag one movie <i>loop</i> and a <i>movie:loop</i> block plays it over and over).</p>
 {weekgrid(blocks, clashids)}
-<h2>Blocks</h2><div class="panel"><table><tr><th class="num">id</th><th>days</th><th>time</th><th>category</th><th>ads</th><th>OP</th><th>season</th><th></th></tr>{rows}</table>
+<h2>Blocks</h2><div class="panel"><table><tr><th class="num">id</th><th>days</th><th>time</th><th>category</th><th>ads</th><th>OP</th><th>news</th><th>season</th><th></th></tr>{rows}</table>
 <p class="dim small">Ads: which commercials play in the block (matched against commercials' categories); empty = any.
 -name leaves a category out: <i>kids, -cereal</i>, or <i>-beer</i> for anything but beer. A show's own ad categories
 win over the block's, but the block's exclusions apply to every show in it.<br>
 OP: an opening run at the start of the block, in front of its first show (and before that show's own OP); it takes
-its time from that slot's commercials, and is left out with a warning in the build log if the slot has no room.</p></div>
+its time from that slot's commercials, and is left out with a warning in the build log if the slot has no room.<br>
+News: seconds of news at the end of the block (90 is usual). The channel's newest newscast from its news folder
+(set on the channel page) plays there when it airs; when there's none new enough, the commercials built into
+the slot play instead. The block's last show gives up that time from its commercials.</p></div>
 <h2>Add a block</h2><div class="panel"><form method="post" action="/plan/{ch}/add" class="row">
 <div class="row" style="gap:6px">{dayboxes('', [])}</div>
 <label>From<input name="start" class="xs" placeholder="06:00" required></label>
@@ -763,6 +770,7 @@ its time from that slot's commercials, and is left out with a warning in the bui
 <label>Category<input name="category" class="m" list="cats" required></label>
 <label>Ads<input name="adcats" class="s" list="fcats" placeholder="any"></label>
 <label>OP {themeselect("opid", "op", None)}</label>
+<label title="Seconds of news at the end of the block (90 is usual); empty for none">News (s)<input name="news" class="xs" placeholder="none"></label>
 <label>Season{seasonselect(snames, None)}</label><button class="go">Add</button></form>
 <p class="dim small">Times are HH:MM, 24-hour; use 24:00 for midnight at the end of the day.</p></div>
 {gapnote}{gen}{datalist("cats", cats + ["movie", "infomercials"] + ["movie:" + c for c in moviecats()])}{datalist("fcats", adcats)}"""
@@ -775,7 +783,7 @@ def post_plan_add(r, n):
     except SystemExit as ex:
         back(f"/plan/{n}", False, str(ex))
     ok, out, _ = call(S.planadd, int(n), days, f"{r.f('start')}-{r.f('end')}", r.f("category"),
-                      r.f("season") or None, r.f("adcats"), r.f("opid"))
+                      r.f("season") or None, r.f("adcats"), r.f("opid"), r.f("news"))
     back(f"/plan/{n}", ok, out, "Block added.")
 
 
@@ -786,7 +794,8 @@ def post_plan_edit(r, n, bid):
         back(f"/plan/{n}#b{bid}", False, str(ex))
     season = r.f("season")
     ok, out, _ = call(S.planedit, int(n), int(bid), days, f"{r.f('start')}-{r.f('end')}",
-                      r.f("category") or None, season or None, not season, r.f("adcats"), r.f("opid"))
+                      r.f("category") or None, season or None, not season, r.f("adcats"), r.f("opid"),
+                      r.f("news"))
     back(f"/plan/{n}", ok, out, f"Block #{bid} saved.")
 
 

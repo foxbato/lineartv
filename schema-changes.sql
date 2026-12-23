@@ -132,6 +132,11 @@ ALTER TABLE channels ADD COLUMN IF NOT EXISTS loudtarget VARCHAR(8) NULL;
 
 -- composite filter per channel: light / strong (NULL = off)
 ALTER TABLE channels ADD COLUMN IF NOT EXISTS composite VARCHAR(8) NULL;
+-- news inserts: a news slot (seconds) at the end of a block; the channel's newscast folder and max age (hours)
+ALTER TABLE plan ADD COLUMN IF NOT EXISTS news SMALLINT NULL;
+ALTER TABLE channels ADD COLUMN IF NOT EXISTS newsdir VARCHAR(1024) NULL;
+ALTER TABLE channels ADD COLUMN IF NOT EXISTS newsmaxage SMALLINT NULL;
+
 -- one airing a day per show (1), across the channel's blocks, while other shows can fill the slot
 ALTER TABLE channels ADD COLUMN IF NOT EXISTS onceaday TINYINT NULL;
 

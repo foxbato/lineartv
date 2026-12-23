@@ -31,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from pymediainfo import MediaInfo
 
-from lineartv import (dbquery, dbexec, LOUD_TARGET, loudtarget, compositelevel, showcomposite, scramblestyle, MEDIA_ROOT, FRAME, DAYNAMES, chanstr, dayschedule, enabledchannels,
+from lineartv import (dbquery, dbexec, LOUD_TARGET, loudtarget, compositelevel, showcomposite, scramblestyle, newsmaxage, MEDIA_ROOT, FRAME, DAYNAMES, chanstr, dayschedule, enabledchannels,
                       tstofloat, getlen, gettablelen, gettime, getchannel, logogeometry, catset, adtags,
                       WIDE_DEFAULT, videogeometry, widemode, widefilters, langcode, adwindows, inwindow)
 
@@ -345,7 +345,7 @@ def insertrem(totalsum, bumpid, segtable):
     segtable.append(['bumper', bumpid, '0.000-' + str(remainder)])
 
 
-def insertcom(segtable, tags=None, tally=None, slotid=None):
+def insertcom(segtable, tags=None, tally=None, slotid=None, reserve=0):
     """Fill the gap between the show and its time slot with commercials.
 
     There is one break after each show segment; commercials go into the
@@ -355,10 +355,11 @@ def insertcom(segtable, tags=None, tally=None, slotid=None):
     given, gets 'ads' and 'repeats' counts. No break follows a part marked
     "join" (an OP or ED running straight into the next part). slotid: the
     content id whose slot length to fill (default: the first part's).
+    reserve: seconds at the end of the slot left for something else (a news slot).
     segtable is changed in place and also returned.
     """
     showid = slotid if slotid is not None else segtable[0][1]
-    remainsum = round(gettimeslotlen(showid) - gettablelen(segtable), 3)
+    remainsum = round(gettimeslotlen(showid) - reserve - gettablelen(segtable), 3)
     commercials = [(c[0], c[1], getlen(c[1]), c[2] if len(c) > 2 else None) for c in getcoms() if c[1]]
     picker = AdPicker(*adpool(commercials, tags or (set(), set())))
     breaks = [[] for _ in segtable]
@@ -918,7 +919,7 @@ def videopick(inputfile):
 # day file untouched. Every clip uses the same settings, starts on a key frame
 # and has no B-frames, so the copies join cleanly. "h264_nvenc" (GPU) or
 # "libx264" (CPU: a little smaller for the same quality, much slower).
-VIDEO_ENCODER = "h264_nvenc"
+VIDEO_ENCODER = os.environ.get("LINEARTV_VIDEO_ENCODER", "h264_nvenc")
 VIDEO_ENC = {
     "h264_nvenc": ['-c:v', 'h264_nvenc', '-preset', 'slow', '-profile:v', 'high', '-rc', 'vbr', '-cq', '19',
                    '-b:v', '0', '-g', '20', '-bf', '0', '-pix_fmt', 'yuv420p'],
@@ -1286,6 +1287,13 @@ def mkclips(channel, day, timeslot, segtable, reuse=None, logos=None):
                     reuse[key] = outputfile
                 continue
         starttime, endtime = seg[2].replace(" ", "").split("-")
+        try:
+            have = float(gettime(sourcepath))
+            if tstofloat(endtime) > have + 1.0:
+                print(f"mkclips: WARNING: {seg[0]} #{seg[1]} {seg[2]} runs past the end of its file "
+                      f"({have:.1f}s), so the clip comes out short")
+        except (TypeError, ValueError, OSError):
+            pass
         oset = clipinfo[2] or 0
         nr = clipinfo[3] or 0
         cropw = clipinfo[4] or 0
@@ -1649,33 +1657,57 @@ def _buildday(channel, date):
 
     pos = 0.0                                          # actual length cut so far
     reuse = {}                                         # clips already cut in this build
-    END = (DAYSECONDS, None, None, "end of day", None)
-    for i, (start, stype, contentid, title, slotcat) in enumerate(items + [END]):
-        if start > DAYSECONDS:
-            print(f"buildday: skipping {title}: starts after midnight")
-            continue
-        gap = start - pos
-        if gap < -FRAME:
-            print(f"buildday: WARNING: running {-gap:.1f}s late before {title}")
+
+    def fillto(target, tag, what):
+        """Commercials and filler from where the cutting has got to up to
+        `target` seconds; returns the new position."""
+        nonlocal pos
+        gap = target - pos
         if gap > FRAME / 2:
-            made = mkclips(channel, day, f"{i:03d}a",
-                           planfill(gap, blockadcats(blocks, day, seasonname, pos)), reuse)
+            made = mkclips(channel, day, f"{tag}a", planfill(gap, blockadcats(blocks, day, seasonname, pos)), reuse)
             pos += sum(cliplen(f) for f in made)
             # A bumper (or the test card) cut to the rest. Cuts land on whole
             # frames, so measure and top up (a few frames at most) until within
             # half a frame.
             for attempt in range(3):
-                rest = start - pos
+                rest = target - pos
                 if rest < FRAME / 2:
                     break
-                made = mkclips(channel, day, f"{i:03d}b{attempt}", planrest(rest), reuse)
+                made = mkclips(channel, day, f"{tag}b{attempt}", planrest(rest), reuse)
                 if not made:
                     break
                 pos += sum(cliplen(f) for f in made)
-            if start - pos > 1:
-                print(f"buildday: WARNING: {start - pos:.1f}s unfilled before {title} (no bumpers or test card in the library?)")
+            if target - pos > 1:
+                print(f"buildday: WARNING: {target - pos:.1f}s unfilled before {what} (no bumpers or test card in the library?)")
+        return pos
+
+    # News slots: the last seconds of each block that has one. The airing that
+    # ends the block leaves them out of its commercials; the slot itself is
+    # built as commercials (played when there's no newscast) and listed in
+    # DAY.news.json for the streamer, which plays the newest newscast there.
+    news, reserve = newsslots_for(blocks, day, seasonname, items)
+    items = sorted(items + [(t, "news", None, f"news ({n}s)", None) for t, n in news], key=lambda x: x[0])
+    nonews = set()                                     # slots dropped: the show before had no room
+
+    END = (DAYSECONDS, None, None, "end of day", None)
+    for i, (start, stype, contentid, title, slotcat) in enumerate(items + [END]):
+        if start > DAYSECONDS:
+            print(f"buildday: skipping {title}: starts after midnight")
+            continue
+        if stype == "news" and start in nonews:
+            continue                                   # dropped: the next item's filler covers its time
+        gap = start - pos
+        if gap < -FRAME:
+            print(f"buildday: WARNING: running {-gap:.1f}s late before {title}")
+        fillto(start, f"{i:03d}", title)
         if stype is None:
             break
+        if stype == "news":
+            length = dict(news)[start]
+            fillto(start + length, f"{i:03d}n", "the end of the news slot")
+            print(f"buildday: {start // 3600:02d}:{(start % 3600) // 60:02d}:{start % 60:02d} news slot, {length}s "
+                  f"(the newest newscast plays here; these commercials if there's none)")
+            continue
         if contentid is None:
             print(f"buildday: WARNING: {title} has no contentid, skipped")
             continue
@@ -1704,8 +1736,16 @@ def _buildday(channel, date):
                 themed += addblockop(segtable, block["opid"], gettimeslotlen(contentid), title)
             except Exception as e:
                 print(f"buildday: ERROR: the block's OP before {title}: {e}")
+        room = reserve.get(start, 0)
+        if room:
+            slotlen = gettimeslotlen(contentid)
+            if gettablelen(segtable) > slotlen - room + FRAME:
+                print(f"buildday: WARNING: no news after {title}: the programme leaves "
+                      f"{max(0, slotlen - gettablelen(segtable)):.0f}s of commercials, the news needs {room}s")
+                nonews.add(start + int(slotlen) - room)
+                room = 0
         try:
-            insertcom(segtable, tags, tally, slotid=contentid)
+            insertcom(segtable, tags, tally, slotid=contentid, reserve=room)
         except (TypeError, IndexError) as e:
             print(f"buildday: no commercial breaks for {title}: {e}")
         logos = {}
@@ -1723,7 +1763,63 @@ def _buildday(channel, date):
 
     print(f"buildday: cut {pos:.3f}s (target {DAYSECONDS}s); reused {reuse.get('_count', 0)} "
           f"repeated clips instead of cutting them again; joining")
-    return mkstream(channel, day, cleanup=True)
+    ok = mkstream(channel, day, cleanup=True)
+    if ok:
+        writenewsslots(channel, day, [sl for sl in news if sl[0] not in nonews])
+    return ok
+
+
+NEWS_FILE_EXTS = (".mp4", ".mkv", ".mov", ".ts", ".m4v", ".avi", ".mpg", ".webm")
+
+
+def newsslots_for(blocks, day, seasonname, items):
+    """This day's news slots [(start, seconds)] (the end of each block with
+    plan.news) and {airing start: seconds to reserve} for the airings that
+    end those blocks. A slot an airing would run into is left out."""
+    news, reserve = [], {}
+    mine = [b for b in blocks if b.get("news") and day in b["days"]
+            and (b["season"] is None or b["season"] == seasonname)]
+    for b in mine:
+        if blockat(blocks, day, seasonname, b["end"] - 1) is not b:      # another block wins that time
+            continue
+        n = int(b["news"])
+        t = int(b["end"]) - n
+        if t <= int(b["start"]):
+            continue
+        clash = None
+        for start, stype, contentid, title, _ in items:
+            try:
+                end = start + int(gettimeslotlen(contentid)) if contentid else start
+            except Exception:
+                end = start
+            if end == b["end"] and start < t:
+                reserve[start] = n                     # ends the block: its commercials make room
+            elif start < b["end"] and end > t:
+                clash = title
+        if clash:
+            print(f"buildday: WARNING: no news at {fmtsecs(t)}: {clash} runs into the slot")
+            continue
+        news.append((t, n))
+    return sorted(news), reserve
+
+
+def writenewsslots(channel, day, news):
+    """DAY.news.json next to the day file: where its news slots are."""
+    path = f"{MEDIA_ROOT}/ch{chanstr(channel)}/{day}.news.json"
+    try:
+        if news:
+            with open(path + ".tmp", "w") as f:
+                json.dump([{"start": t, "length": n} for t, n in news], f)
+            os.replace(path + ".tmp", path)
+        elif os.path.exists(path):
+            os.remove(path)
+    except OSError as ex:
+        print(f"buildday: WARNING: couldn't record the news slots: {ex}")
+
+
+def fmtsecs(t):
+    t = int(t)
+    return f"{t // 3600:02d}:{t % 3600 // 60:02d}:{t % 60:02d}"
 
 
 def buildplaylistday(channel, date, chan, day, logo):
@@ -2060,10 +2156,13 @@ def servechannel(channel, port=None, stop=None):
     httpd = ThreadingHTTPServer(("", port), _makehandler(relay, channel))
     httpd.daemon_threads = True
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    newsstop = threading.Event()
+    threading.Thread(target=watchnews, args=(channel, newsstop), daemon=True).start()
     print(f"servechannel {channel}: serving on http://<this server>:{port}/", flush=True)
     try:
         streamchannel(channel, f"udp://127.0.0.1:{relayport}", stop)
     finally:
+        newsstop.set()
         relay.close()                     # disconnects every client
         httpd.shutdown()
         httpd.server_close()
@@ -2162,6 +2261,7 @@ def streamchannel(channel, dest=None, stop=None):
     # real time, so after an abnormal end the next run's timeline starts a
     # little later to avoid overlapping (going backwards) on the clients.
     tsmargin = 0.0
+    donenews = set()                         # (day file, slot start)s already dealt with
 
     while not stop.is_set():
         now = datetime.now()
@@ -2186,18 +2286,45 @@ def streamchannel(channel, dest=None, stop=None):
             stop.wait(max(untilmidnight, 0) + 0.05)
             continue
 
+        # News slots: at a slot's start play the newest newscast instead of the
+        # day file (whose commercials there stay as the stand-in); otherwise
+        # run the day file only up to the next slot.
+        slots = newsslots(dayfile)
+        source, runfor, seek = dayfile, untilmidnight, offset
+        for sl in slots:
+            key = (dayfile, sl["start"])
+            if key in donenews or not (sl["start"] - 0.5 <= offset < sl["start"] + sl["length"] - 1):
+                continue
+            donenews.add(key)
+            if offset - sl["start"] > 2.0:
+                break                         # came in partway: let the stand-in play
+            item = latestnews(channel)
+            if item:
+                source, seek = item, 0.0
+                runfor = min(sl["start"] + sl["length"] - offset, untilmidnight)
+                print(f"{tag}: news slot at {fmtsecs(sl['start'])}: {os.path.basename(item)}", flush=True)
+            else:
+                print(f"{tag}: news slot at {fmtsecs(sl['start'])}: no newscast new enough, the commercials play",
+                      flush=True)
+            break
+        if source == dayfile:
+            upcoming = [sl["start"] for sl in slots if sl["start"] > offset + 0.5 and (dayfile, sl["start"]) not in donenews]
+            if upcoming:
+                runfor = min(runfor, min(upcoming) - offset)   # stop on the slot's first frame
+
         cmd = ['ffmpeg', '-hide_banner', '-loglevel', 'warning', '-nostats',
                '-progress', 'pipe:1', '-stats_period', '1',
                '-re'] + _noburst() + [
-               '-ss', f"{offset:.3f}", '-i', dayfile,
+               '-ss', f"{seek:.3f}", '-i', source,
                '-map', '0', '-c', 'copy',
                # insurance: repeat the decoder setup (SPS/PPS) at every keyframe
                # so a player tuning in mid-stream can start at the next one
                '-bsf:v', 'dump_extra=freq=keyframe',
-               '-t', f"{untilmidnight:.3f}",   # stop exactly at midnight even if the file runs long
+               '-t', f"{runfor:.3f}",          # stop exactly at midnight (or the next news slot)
                '-output_ts_offset', f"{time.monotonic() - epoch + tsmargin:.3f}",
                '-f', 'mpegts', dest]
-        print(f"{tag}: {dayfile} from {now:%H:%M:%S.%f}"[:-3] + f" -> {dest}", flush=True)
+        if source == dayfile:
+            print(f"{tag}: {dayfile} from {now:%H:%M:%S.%f}"[:-3] + f" -> {dest}", flush=True)
         started = time.monotonic()
         playing = _fileid(dayfile)
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True)
@@ -2253,6 +2380,143 @@ def _noburst():
                              capture_output=True, text=True).stdout
         _NOBURST = ['-readrate_initial_burst', '0'] if 'readrate_initial_burst' in out else []
     return _NOBURST
+
+
+def newsslots(dayfile):
+    """The day file's news slots [{'start', 'length'}] from DAY.news.json."""
+    path = dayfile[:-3] + ".news.json"
+    try:
+        with open(path) as f:
+            return sorted((s for s in json.load(f) if s.get("length")), key=lambda s: s["start"])
+    except (OSError, ValueError):
+        return []
+
+
+def newsdir(channel):
+    return MEDIA_ROOT + "/ch" + chanstr(channel) + "/news"
+
+
+def _newstime(path):
+    """When a newscast was made: from a YYYYMMDD-HHMMSS in its name, else its file time."""
+    m = re.search(r"(\d{8})[-_T]?(\d{6})", os.path.basename(path))
+    if m:
+        try:
+            return datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S").timestamp()
+        except ValueError:
+            pass
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0
+
+
+def latestnews(channel):
+    """The newest prepared newscast for the channel (path), or None when
+    there's none within its news max age."""
+    chan = getchannel(channel) or {}
+    oldest = time.time() - newsmaxage(chan) * 3600
+    best = None
+    for f in glob.glob(newsdir(channel) + "/*.ts"):
+        if ".part" in os.path.basename(f):
+            continue
+        t = _newstime(f)
+        if t >= oldest and (best is None or t > best[0]):
+            best = (t, f)
+    return best[1] if best else None
+
+
+def watchnews(channel, stop):
+    """Get the channel's newscasts ready as the bot writes them: each new file
+    in its news folder is prepared (playout.py newsprep) once it has stopped
+    growing, newest first. Old ones are tidied away."""
+    tag = f"news {channel}"
+    sizes = {}
+    while not stop.wait(15):
+        try:
+            chan = getchannel(channel) or {}
+        except Exception:
+            continue
+        src = (chan.get("newsdir") or "").strip()
+        if not src or not os.path.isdir(src):
+            continue
+        oldest = time.time() - newsmaxage(chan) * 3600
+        out = newsdir(channel)
+        os.makedirs(out, exist_ok=True)
+        files = [f for f in glob.glob(os.path.join(src, "*")) if f.lower().endswith(NEWS_FILE_EXTS)]
+        files = sorted((f for f in files if _newstime(f) >= oldest), key=_newstime, reverse=True)[:3]
+        for f in files:
+            target = os.path.join(out, os.path.splitext(os.path.basename(f))[0] + ".ts")
+            if os.path.exists(target):
+                continue
+            try:
+                st = os.stat(f)
+            except OSError:
+                continue
+            if sizes.get(f) != st.st_size or time.time() - st.st_mtime < 10:
+                sizes[f] = st.st_size                  # still being written: look again next time
+                continue
+            print(f"{tag}: preparing {os.path.basename(f)}", flush=True)
+            try:
+                r = subprocess.run([sys.executable, os.path.abspath(__file__), "newsprep", str(channel), f, target],
+                                   capture_output=True, text=True, timeout=900)
+                print(f"{tag}: " + (f"ready: {os.path.basename(target)}" if r.returncode == 0 and os.path.exists(target)
+                                    else f"couldn't prepare {os.path.basename(f)}: {(r.stdout + r.stderr).strip()[-300:]}"),
+                      flush=True)
+            except subprocess.TimeoutExpired:
+                print(f"{tag}: preparing {os.path.basename(f)} took too long; skipped", flush=True)
+        for f in glob.glob(out + "/*.ts"):                # tidy: a week past usable
+            if _newstime(f) < oldest - 7 * 86400 or (".part" in f and time.time() - os.path.getmtime(f) > 3600):
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+
+
+NEWS_LONGEST = 600            # seconds of a newscast prepared at most
+
+
+def newsprep(channel, source, target):
+    """Encode a newscast for the channel, as a clip of the day file would be:
+    its loudness, audio language, composite filter and scrambling. The whole
+    newscast (up to NEWS_LONGEST); the streamer plays as much as a slot holds."""
+    chan = getchannel(channel)
+    if not chan:
+        raise SystemExit(f"no channel {channel}")
+    try:
+        level = compositelevel(chan.get("composite"))
+    except ValueError:
+        level = None
+    _COMPOSITE.update(filter=COMPOSITE.get(level), channel=level, shows={})
+    try:
+        _SCRAMBLE["style"] = scramblestyle(chan.get("scramble"))
+    except ValueError:
+        _SCRAMBLE["style"] = None
+    length = min(float(gettime(source) or 0), NEWS_LONGEST)
+    if length < 1:
+        raise SystemExit(f"newsprep: {source} has no length")
+    vid = virtualid(source)
+    audio = audiochoice(channel, vid)
+    track, nch = audiopick(source, audio)
+    gain = None
+    try:
+        gain = gainfor(channel, vid, source, track, nch)
+    except Exception as ex:
+        print(f"newsprep: loudness: {ex}; no gain")
+    tmp = target[:-3] + ".part.ts"
+    ok = mkpart(source, tmp, "0:00:00.000", f"{length:.3f}", 0, 0, 0, 0, 0, 0, None, WIDE_DEFAULT, audio, gain)
+    if not ok or not os.path.exists(tmp):
+        raise SystemExit(f"newsprep: encoding {source} failed")
+    # finished like a day file (mkstream): AAC sound, so the stream doesn't
+    # change audio format when the newscast comes on
+    tmp2 = target[:-3] + ".part2.ts"
+    r = subprocess.run(['ffmpeg', '-hide_banner', '-nostdin', '-y', '-v', 'error', '-i', tmp, '-map', '0',
+                        '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-avoid_negative_ts', 'make_zero',
+                        '-f', 'mpegts', tmp2])
+    os.remove(tmp)
+    if r.returncode != 0 or not os.path.exists(tmp2):
+        raise SystemExit(f"newsprep: finishing {source} failed")
+    os.replace(tmp2, target)
+    return 0
 
 
 def _readprogress(proc, state):
@@ -2320,6 +2584,8 @@ def main(argv):
         else:
             streamchannel(int(args[0]), extra)
         return 0
+    if cmd == "newsprep" and len(args) == 3 and args[0].isdigit():
+        return newsprep(int(args[0]), args[1], args[2])
     if cmd == "build" and len(args) == 2 and args[0].isdigit():
         try:
             date = datetime.strptime(args[1], "%Y-%m-%d").date()

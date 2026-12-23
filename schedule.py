@@ -703,11 +703,29 @@ def parsetimes(text):
 
 
 def planrows(channel):
-    rows = dbquery("SELECT id, days, starttime, endtime, category, season, adcats, opid FROM plan "
+    rows = dbquery("SELECT id, days, starttime, endtime, category, season, adcats, opid, news FROM plan "
                    "WHERE channel = %s ORDER BY starttime, id", (int(channel),))
     return [{"id": r[0], "days": r[1].split(","), "start": int(r[2]), "end": int(r[3]),
-             "category": r[4], "season": r[5] or None, "adcats": r[6] or "", "opid": r[7] or None}
+             "category": r[4], "season": r[5] or None, "adcats": r[6] or "", "opid": r[7] or None,
+             "news": r[8] or None}
             for r in rows]
+
+
+def blocknews(value):
+    """A block's news slot from what was typed: seconds (10-600), 'on' for the
+    usual 90, or None for none ('', 0, off). SystemExit if it isn't."""
+    v = str(value).strip().lower() if value is not None else ""
+    if v in ("", "0", "off", "none", "no"):
+        return None
+    if v in ("on", "yes"):
+        return 90
+    try:
+        secs = int(float(v.rstrip("s")))
+    except ValueError:
+        raise SystemExit(f"news: {value!r} isn't a number of seconds (or on/off)")
+    if not 10 <= secs <= 600:
+        raise SystemExit("news: between 10 and 600 seconds")
+    return secs
 
 
 def blockop(value):
@@ -730,7 +748,8 @@ def fmtblock(b):
     season = f"  [{b['season']} only]" if b["season"] else ""
     ads = f"  (ads: {b['adcats']})" if b.get("adcats") else ""
     op = f"  (OP #{b['opid']})" if b.get("opid") else ""
-    return f"{fmtdays(b['days']):16} {fmt(b['start'])}-{fmt(b['end'])}  {b['category']}{season}{ads}{op}"
+    news = f"  (news {b['news']}s at the end)" if b.get("news") else ""
+    return f"{fmtdays(b['days']):16} {fmt(b['start'])}-{fmt(b['end'])}  {b['category']}{season}{ads}{op}{news}"
 
 
 def planoverlaps(blocks):
@@ -807,9 +826,10 @@ def showplan(channel):
             print(f"     {fmtdays(days):16} {fmt(start)}-{fmt(end)}")
 
 
-def planadd(channel, days, times, category, season=None, adcats=None, opid=None):
+def planadd(channel, days, times, category, season=None, adcats=None, opid=None, news=None):
     days = parsedays(days)
     opid = blockop(opid)
+    news = blocknews(news)
     start, end = parsetimes(times)
     checkseason(channel, season)
     new = {"id": "new", "days": days, "start": start, "end": end, "category": category, "season": season}
@@ -821,9 +841,9 @@ def planadd(channel, days, times, category, season=None, adcats=None, opid=None)
                          "edit or remove that block first")
     newid = getmaxid("id", "plan")
     adcats = catlist(adcats) or None
-    dbexec("INSERT INTO plan (id, channel, days, starttime, endtime, category, season, adcats, opid) "
-           "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
-           (newid, int(channel), ",".join(days), start, end, category, season, adcats, opid))
+    dbexec("INSERT INTO plan (id, channel, days, starttime, endtime, category, season, adcats, opid, news) "
+           "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+           (newid, int(channel), ",".join(days), start, end, category, season, adcats, opid, news))
     checkcategory(category)
     checkadcats(adcats)
     return newid
@@ -848,7 +868,7 @@ def checkadcats(adcats):
 
 
 def planedit(channel, blockid, days=None, times=None, category=None, season=None, noseason=False, adcats=None,
-             opid=None):
+             opid=None, news=None):
     """adcats: None leaves them as they are; '' clears them. opid: None leaves
     the block's OP as it is; '' or 0 removes it; else an OP clip's id."""
     blocks = planrows(channel)
@@ -870,14 +890,16 @@ def planedit(channel, blockid, days=None, times=None, category=None, season=None
         b["adcats"] = catlist(adcats)
     if opid is not None:
         b["opid"] = blockop(opid)
+    if news is not None:
+        b["news"] = blocknews(news)
     clashes = [c for c in planoverlaps(blocks) if b in c[:2]]
     if clashes:
         a, o, d = clashes[0]
         other = o if a is b else a
         raise SystemExit(f"that would overlap #{other['id']} {fmtblock(other)} on {fmtdays(d)}")
     dbexec("UPDATE plan SET days = %s, starttime = %s, endtime = %s, category = %s, season = %s, adcats = %s, "
-           "opid = %s WHERE id = %s", (",".join(b["days"]), b["start"], b["end"], b["category"], b["season"],
-                                       b["adcats"] or None, b["opid"], blockid))
+           "opid = %s, news = %s WHERE id = %s", (",".join(b["days"]), b["start"], b["end"], b["category"],
+                                                  b["season"], b["adcats"] or None, b["opid"], b["news"], blockid))
     checkcategory(b["category"])
     if adcats:
         checkadcats(b["adcats"])
@@ -1341,6 +1363,8 @@ def main(argv):
                         "(default: any; a show's own ad categories win, the block's exclusions always apply)")
     q.add_argument("--op", metavar="ID", help="an OP clip (its library number) run at the start of the block, "
                                               "in front of its first show")
+    q.add_argument("--news", metavar="SECONDS", help="a news slot at the end of the block (on = 90 s): the "
+                                                     "channel's newest newscast plays there")
     q = psub.add_parser("edit", help="change a block")
     q.add_argument("channel", type=int)
     q.add_argument("blockid", type=int)
@@ -1351,6 +1375,7 @@ def main(argv):
     q.add_argument("--no-season", action="store_true", help="make it apply all year")
     q.add_argument("--ads", metavar="CATEGORIES", help="commercials to play, -name to leave one out ('' for any)")
     q.add_argument("--op", metavar="ID", help="the block's OP clip, run at its start (0 or none: no OP)")
+    q.add_argument("--news", metavar="SECONDS", help="the block's news slot at its end (on = 90 s; off: none)")
     q = psub.add_parser("remove", help="remove a block")
     q.add_argument("channel", type=int)
     q.add_argument("blockid", type=int)
@@ -1431,12 +1456,13 @@ def main(argv):
     if a.cmd == "plan":
         if a.plancmd == "add":
             try:
-                planadd(a.channel, a.days, a.times, a.category, a.season, a.ads, a.op)
+                planadd(a.channel, a.days, a.times, a.category, a.season, a.ads, a.op, a.news)
             except ValueError as e:
                 raise SystemExit(str(e))
         elif a.plancmd == "edit":
             try:
-                planedit(a.channel, a.blockid, a.days, a.times, a.category, a.season, a.no_season, a.ads, a.op)
+                planedit(a.channel, a.blockid, a.days, a.times, a.category, a.season, a.no_season, a.ads, a.op,
+                         a.news)
             except ValueError as e:
                 raise SystemExit(str(e))
         elif a.plancmd == "remove":
