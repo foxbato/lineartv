@@ -4,6 +4,7 @@
     python3 playout.py serve                         serve every enabled channel (the service)
     python3 playout.py serve CHANNEL [PORT]          serve one channel over HTTP (Pis pull it)
     python3 playout.py build CHANNEL YYYY-MM-DD      build one day file
+    python3 playout.py repair CHANNEL YYYY-MM-DD     mend one: recut only the clips with no picture
     python3 playout.py nightly [CHANNEL...]          build tomorrow, delete yesterday
                                                      (every enabled channel if none given)
 
@@ -417,12 +418,13 @@ def getscan(sourcepath):
     5, true interlaced video doesn't. A progressive file at 50/60 frames a
     second is never pulldown: film in it is whole frames held 2 and 3 times,
     already right for 59.94, which inverse telecine would break (stutter);
-    nor is anything that isn't 29.97 (25, 24, 23.976 fps).
+    nor is anything that isn't 29.97 (25, 24, 23.976 fps), or a progressive
+    file that isn't MPEG-2: only those two can carry pulldown.
     Remembered per file."""
     if sourcepath in _SCAN:
         return _SCAN[sourcepath]
     probe = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',
-                            'stream=field_order,avg_frame_rate,r_frame_rate', '-of', 'default=nw=1',
+                            'stream=codec_name,field_order,avg_frame_rate,r_frame_rate', '-of', 'default=nw=1',
                             str(sourcepath)], capture_output=True, text=True).stdout
     info = {}
     for line in probe.splitlines():           # TS can list a stream twice: the first wins
@@ -450,12 +452,19 @@ def getscan(sourcepath):
     # interlaced or progressive: the frames as they are. Repeated fields: with
     # the DVD's pulldown flags applied (repeatfields), which is what shows soft
     # pulldown, but which also weaves progressive frames into combed-looking ones.
-    if (not flagged and fps >= 40) or (fps and not 29.0 <= fps <= 30.1):
-        # 50/60p: no pulldown to undo. And 3:2 pulldown only makes 29.97 out of
-        # film: a 25 fps (or 24/23.976) source is never pulldown, and
-        # repeatfields on frames without field flags weaves them into combed
-        # ones that look like repeats (an AV1 25p clip came out as "film", and
-        # the film filters then gave no picture at all)
+    mpeg2 = info.get("codec_name") == "mpeg2video"
+    ntsc = not fps or 29.0 <= fps <= 30.1 or (flagged and 59.0 <= fps <= 60.1)   # a remux may label it 59.94
+    if not ntsc or not (flagged or mpeg2) or (not flagged and fps >= 40):
+        # Pulldown can only be there in 29.97 video that carries it: an MPEG-2
+        # file (DVD soft pulldown, its repeat-field flags, which repeatfields
+        # applies) or one flagged interlaced (hard pulldown). A progressive
+        # H.264/HEVC/AV1/VP9 file (WEB-DL, YouTube, x264 DVD rip), or anything
+        # at 25, 24, 23.976 or 50/60 fps, is never pulldown. Checking those
+        # anyway took them for film: animation holding a drawing for 2-3 frames
+        # reads as repeated fields; and the film filters (since fps=30000/1001
+        # was added for Happy Days) drop frames without field flags, so such
+        # clips came out with frames missing or no picture at all. (Some MPEG-2
+        # remuxes are labelled 59.94 with 29.97 pulldown in them: Happy Days.)
         repeats = 0.0
     else:
         _, rep = idet("repeatfields,idet")
@@ -1367,7 +1376,8 @@ CLIPCACHE_DAYS = 7
 # Bumped whenever a change alters how clips come out: clips kept from before
 # (clip caches, a resumed build's leftovers) are then cut again.
 #   2: a source ending early has its last frame held (tpad), so every clip is exactly its length
-CLIPCACHE_VERSION = 2
+#   3: progressive non-MPEG-2 sources are no longer taken for film (they lost frames or their picture)
+CLIPCACHE_VERSION = 3
 _CLIPCACHE = {"dir": None, "hits": 0, "made": 0, "used": set()}
 _LOOPINFO = {}        # channel -> (loop.json's identity, its length): the streamer's
 
@@ -1498,8 +1508,20 @@ def mkclips(channel, day, timeslot, segtable, reuse=None, logos=None):
             if not black:
                 job.update(sourcepath=sourcepath, clipinfo=clipinfo, logo=logo, wide=_WIDE[seg[1]], audio=audio,
                            gain=gain, compfilter=COMPOSITE.get(comp))
-            if pipe:
+            if pipe or _PLAN["active"]:
                 job["predicted"] = _predictlen(job)
+        if _PLAN["active"]:
+            # planning only (see planday): note what this clip would be, cut nothing
+            # (unless its length can't be known without cutting it)
+            if job is None:
+                continue
+            length = job["predicted"]
+            if length is None:
+                length = cliplen(outputfile) if _cutjob(job) else 0.0
+            _PLAN["jobs"][os.path.basename(outputfile)] = job
+            _PLAN["len"][outputfile] = length
+            done[clipnum] = outputfile
+            continue
         with lock:
             if resumed(outputfile, recipe):          # left by an earlier build of this day
                 done[clipnum] = outputfile
@@ -1603,10 +1625,12 @@ def _predictlen(job):
 
 def madelen(files):
     """The length of clips mkclips returned: measured, or as predicted for
-    ones still waiting in the day's queue."""
+    ones still waiting in the day's queue (or only planned, see planday)."""
     total = 0.0
     for f in files:
-        if _PIPE.active and f in _PIPE.predicted:
+        if _PLAN["active"] and f in _PLAN["len"]:
+            total += _PLAN["len"][f]
+        elif _PIPE.active and f in _PIPE.predicted:
             total += _PIPE.predicted[f]
         else:
             total += cliplen(f)
@@ -1660,6 +1684,213 @@ def _finishjob(job, ok, reuse, done, queued, pipe=None, real=None):
 
 class _Replan(Exception):
     pass
+
+
+class _PlanDone(Exception):
+    pass
+
+
+_PLAN = {"active": False, "jobs": {}, "len": {}}
+
+
+def planday(channel, date):
+    """The clips a build of this day would cut, without cutting them:
+    {clip file name: job}. Builds plan the same day the same way every time
+    (seeded choices, every length known beforehand), so this is exactly what
+    the last build made, as long as the schedule and library haven't changed."""
+    _PLAN.update(active=True, jobs={}, len={})
+    try:
+        _buildday1(channel, date)
+    except _PlanDone:
+        pass
+    finally:
+        _PLAN["active"] = False
+    return dict(_PLAN["jobs"])
+
+
+def _videopackets(path):
+    """[(pts, keyframe)] of a file's video packets, in order."""
+    out = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+                          'packet=pts_time,flags', '-of', 'csv=p=0', path], capture_output=True, text=True).stdout
+    pk = []
+    for line in out.splitlines():
+        f = line.strip().strip(",").split(",")
+        try:
+            pk.append((float(f[0]), "K" in (f[1] if len(f) > 1 else "")))
+        except (ValueError, IndexError):
+            pass
+    pk.sort()
+    return pk
+
+
+def _clock(t):
+    return f"{int(t // 3600):02d}:{int(t % 3600 // 60):02d}:{t % 60:06.3f}"
+
+
+def repairday(channel, date, spans=None):
+    """Mend a built day file in place: the clips in stretches with no picture
+    (or in `spans`, [(from, to)] in seconds, whatever they hold) are cut again
+    and swapped in at their exact places; the rest of the file is copied as
+    it is. The day is planned again without cutting (planday) to know what
+    each clip was; DAY.txt, the last build's list, says where each one is."""
+    chan = getchannel(channel)
+    if playlist.isplaylist(chan):
+        print("repair: a playlist channel's loop is built again instead (playout.py build)")
+        return False
+    day = _dayname(channel, date, chan)
+    chdir = MEDIA_ROOT + "/ch" + chanstr(channel)
+    dayfile, listfile, tempdir = f"{chdir}/{day}.ts", f"{chdir}/{day}.txt", chdir + "/temp"
+    if not (os.path.exists(dayfile) and os.path.exists(listfile)):
+        print(f"repair: no {day}.ts and {day}.txt for channel {channel} to mend; build the day instead")
+        return False
+    entries, pos = [], 0.0
+    with open(listfile) as f:
+        name = None
+        for line in f:
+            if line.startswith("file "):
+                name = os.path.basename(line[5:].strip().strip("'"))
+            elif line.startswith("duration ") and name:
+                d = float(line.split()[1])
+                entries.append([name, pos, d])
+                pos += d
+                name = None
+    print(f"repair: {day}.ts, {len(entries)} clips, {pos:.3f}s; reading its picture")
+    pk = _videopackets(dayfile)
+    if not pk:
+        print("repair: ERROR: no video in the day file at all; build the day instead")
+        return False
+    t0 = pk[0][0]
+    if spans:
+        bad = [i for i, (n, s, d) in enumerate(entries) if any(s < b and s + d > a for a, b in spans)]
+    else:
+        gaps = [(pk[i][0] - t0, pk[i + 1][0] - t0) for i in range(len(pk) - 1) if pk[i + 1][0] - pk[i][0] > 0.5]
+        if pk[-1][0] - t0 < pos - 0.5:
+            gaps.append((pk[-1][0] - t0, pos))
+        for a, b in gaps:
+            print(f"repair: no picture from {_clock(a)} to {_clock(b)}")
+        bad = [i for i, (n, s, d) in enumerate(entries) if any(s < b - FRAME and s + d > a + FRAME for a, b in gaps)]
+    if not bad:
+        print("repair: nothing to mend")
+        return True
+    print(f"repair: {len(bad)} clips to cut again; planning the day (nothing is cut)")
+    import fcntl
+    lockfile = open(f"{tempdir}/.build-{day}.lock", "w") if os.path.isdir(tempdir) else None
+    if lockfile:
+        try:
+            fcntl.flock(lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print(f"repair: a build of {day} is running; wait for it")
+            return False
+    os.makedirs(tempdir, exist_ok=True)
+    jobs = planday(channel, date)
+    todo = []
+    for i in bad:
+        name, s, d = entries[i]
+        job = jobs.get(name)
+        if not job or abs((job.get("predicted") or d) - d) > 0.002:
+            print(f"repair: ERROR: {name} ({_clock(s)}) isn't planned the way it was built (the schedule or the "
+                  f"library changed since?): build the day again instead")
+            return False
+        job["dups"] = []
+        todo.append((i, job))
+    print("repair: cutting " + ", ".join(f"{entries[i][0]} ({_clock(entries[i][1])})" for i, _ in todo), flush=True)
+    results = _runjobs([j for _, j in todo])
+    made = []
+    for (i, job), ok in zip(todo, results):
+        want = round(entries[i][2] / FRAME)
+        if not ok or countframes(job["outputfile"]) != want:
+            print(f"repair: ERROR: {entries[i][0]} couldn't be cut again as it was ({countframes(job['outputfile'])} "
+                  f"of {want} frames); the day file is left as it was")
+            return False
+        made.append(job["outputfile"])
+    # each clip starts on a keyframe: the day file's cut points are the keyframes
+    # nearest where its list puts them (the join moves them a frame or so)
+    keys = [t for t, k in pk if k]
+
+    def boundary(i):
+        if i == 0:
+            return pk[0][0]
+        want = t0 + entries[i][1]
+        k = min(keys, key=lambda t: abs(t - want))
+        if abs(k - want) > 4 * FRAME:
+            raise RuntimeError(f"no keyframe at {entries[i][0]}'s start ({_clock(entries[i][1])})")
+        return k
+    runs = []
+    for i in bad:
+        if runs and runs[-1][1] == i - 1:
+            runs[-1][1] = i
+        else:
+            runs.append([i, i])
+    pieces, cursor = [], 0
+    try:
+        st = float(subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=start_time', '-of', 'csv=p=0',
+                                   dayfile], capture_output=True, text=True).stdout.strip() or 0)
+        for r, (a, b) in enumerate(runs):
+            mid = f"{tempdir}/repair-{day}-{r}.ts"
+            lst = mid + ".txt"
+            with open(lst, "w") as f:
+                for i in range(a, b + 1):
+                    f.write(f"file '{tempdir}/{entries[i][0]}'\nduration {entries[i][2]:.6f}\n")
+            cmd = ['ffmpeg', '-hide_banner', '-nostdin', '-y', '-fflags', '+genpts+igndts', '-f', 'concat',
+                   '-safe', '0', '-i', lst, '-map', '0:v:0', '-c:v', 'copy', '-f', 'mpegts', mid + ".v.ts",
+                   '-map', '0:a:0', '-c:a', 'aac', '-b:a', '192k', '-f', 'mpegts', mid + ".a.ts"]
+            if subprocess.run(cmd, capture_output=True).returncode != 0:
+                raise RuntimeError(f"couldn't join the new clips for {_clock(entries[a][1])}")
+            if cursor < a:
+                # up to the end of the last good clip before the stretch (no picture
+                # at the stretch's start, so no keyframe to go by there)
+                pieces.append(("keep", boundary(cursor), boundary(a - 1) + entries[a - 1][2]))
+            pieces.append(("new", mid, None))
+            cursor = b + 1
+        if cursor < len(entries):
+            pieces.append(("keep", boundary(cursor), None))
+        # The kept parts are copied out of the day file picture and sound apart:
+        # joined as one, ffmpeg's concat leaves a part as soon as any packet
+        # passes its end, and in a TS the sound runs ahead of the picture, so
+        # the last frames before each cut would be lost.
+        vlist, alist = f"{tempdir}/repair-{day}.v.txt", f"{tempdir}/repair-{day}.a.txt"
+        with open(vlist, "w") as fv, open(alist, "w") as fa:
+            for k, (kind, a, b) in enumerate(pieces):
+                if kind == "new":
+                    fv.write(f"file '{a}.v.ts'\n")
+                    fa.write(f"file '{a}.a.ts'\n")
+                    continue
+                out = f"{tempdir}/repair-{day}-keep{k}"
+                length = ['-t', f"{b - a:.6f}"] if b is not None else []
+                cmd = ['ffmpeg', '-hide_banner', '-nostdin', '-y', '-ss', f"{a - st + 0.001:.6f}", '-i', dayfile,
+                       '-map', '0:v:0', '-c', 'copy', *length, '-f', 'mpegts', out + ".v.ts",
+                       '-map', '0:a:0', '-c', 'copy', *length, '-f', 'mpegts', out + ".a.ts"]
+                print(f"repair: copying {_clock(a - t0)}" + (f" to {_clock(b - t0)}" if b else " to the end"), flush=True)
+                if subprocess.run(cmd, capture_output=True).returncode != 0:
+                    raise RuntimeError("couldn't copy out the day file's good parts")
+                fv.write(f"file '{out}.v.ts'\n")
+                fa.write(f"file '{out}.a.ts'\n")
+        tmp = dayfile + ".repair.tmp"
+        cmd = ['ffmpeg', '-hide_banner', '-nostdin', '-y', '-f', 'concat', '-safe', '0', '-i', vlist,
+               '-f', 'concat', '-safe', '0', '-i', alist, '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy',
+               '-avoid_negative_ts', 'make_zero', '-f', 'mpegts', tmp]
+        print("repair: putting the day file back together (copied, not encoded)", flush=True)
+        if subprocess.run(cmd, capture_output=True).returncode != 0:
+            raise RuntimeError("couldn't put the day file back together")
+        old, new = float(gettime(dayfile)), float(gettime(tmp))
+        newpk = _videopackets(tmp)
+        holes = [(newpk[i][0], newpk[i + 1][0]) for i in range(len(newpk) - 1) if newpk[i + 1][0] - newpk[i][0] > 0.5]
+        if abs(new - old) > 0.5 or (not spans and holes):
+            raise RuntimeError(f"the mended file came out wrong ({new:.3f}s, was {old:.3f}s; "
+                               f"{len(holes)} stretches still without picture)")
+        os.replace(tmp, dayfile)
+        print(f"repair: done: {day}.ts mended ({new:.3f}s); channels playing it switch to it at once")
+        return True
+    except RuntimeError as ex:
+        print(f"repair: ERROR: {ex}; the day file is left as it was")
+        return False
+    finally:
+        for f in made + glob.glob(f"{tempdir}/repair-{day}*") + [dayfile + ".repair.tmp"]:
+            for g in (f, f + ".key"):
+                try:
+                    os.remove(g)
+                except OSError:
+                    pass
 
 
 class _DayPipe:
@@ -2425,6 +2656,8 @@ def _buildday1(channel, date):
               + (f" (logo in part {list(logos)[0] + 1} at {list(logos.values())[0]['at']:.0f}s)" if logos else "")
               + ads)
 
+    if _PLAN["active"]:
+        raise _PlanDone()
     _PIPE.finish()                                     # every clip cut, as planned (else: _Replan)
     gone = pruneclipcache(sharedcachedir(), days=SHARED_CACHE_DAYS) if os.path.isdir(sharedcachedir()) else 0
     print(f"buildday: cut {pos:.3f}s (target {DAYSECONDS}s); reused {reuse.get('_count', 0)} "
@@ -2530,6 +2763,8 @@ def buildplaylistloop(channel, chan, day, logo):
         index.append({"key": c["key"], "start": round(pos, 6), "length": round(got, 6)})
         print(f"buildday: {fmtsecs(pos)} {title}", flush=True)
         pos += got
+    if _PLAN["active"]:
+        raise _PlanDone()
     _PIPE.finish()                                     # every clip cut, as planned (else: _Replan)
     if not index:
         print("buildday: ERROR: none of the playlist's clips could be cut")
@@ -3339,6 +3574,9 @@ def main(argv):
              "       playout.py serve CHANNEL [PORT]        serve one channel\n"
              "       playout.py stream CHANNEL [DEST]       push one channel as UDP to DEST\n"
              "       playout.py build CHANNEL YYYY-MM-DD    build the day file for that date\n"
+             "       playout.py repair CHANNEL YYYY-MM-DD [HH:MM-HH:MM ...]\n"
+             "                                              mend a built day file: cut again the clips\n"
+             "                                              with no picture (or in those times) only\n"
              "       playout.py nightly [--jobs N] [CHANNEL...]\n"
              "                                              build tomorrow, delete yesterday (every enabled\n"
              "                                              channel if none given; N channels at a time,\n"
@@ -3357,6 +3595,18 @@ def main(argv):
         return 0
     if cmd == "newsprep" and len(args) == 3 and args[0].isdigit():
         return newsprep(int(args[0]), args[1], args[2])
+    if cmd == "repair" and len(args) >= 2 and args[0].isdigit():
+        try:
+            date = datetime.strptime(args[1], "%Y-%m-%d").date()
+            spans = []
+            for a in args[2:]:                  # HH:MM-HH:MM
+                x, y = a.split("-")
+                spans.append((tstofloat(x if x.count(":") == 2 else x + ":00"),
+                              tstofloat(y if y.count(":") == 2 else y + ":00") or DAYSECONDS))
+        except ValueError:
+            print(usage)
+            return 2
+        return 0 if repairday(int(args[0]), date, spans or None) else 1
     if cmd == "build" and len(args) == 2 and args[0].isdigit():
         try:
             date = datetime.strptime(args[1], "%Y-%m-%d").date()
