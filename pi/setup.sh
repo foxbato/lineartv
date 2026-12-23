@@ -4,6 +4,9 @@
 #   sudo ./setup.sh CHANNEL SERVER [--readonly] [--no-console | --console] [--ir[=GPIO]] [--display=TYPE]
 #   e.g. sudo ./setup.sh 3 10.0.10.5     -> plays http://10.0.10.5:8003/
 #
+# On a box that's already set up, CHANNEL and SERVER can be left out: the
+# ones in tvchannel.conf stay, e.g. sudo ./setup.sh --buttons --power-button
+#
 # Run it from the folder holding tvchannel.sh, tvchannel.service and
 # tvchannel.conf. Made for a Pi 2B, 3B/3B+, 4B or Zero 2 W (composite + audio
 # on the AV jack, or the Zero's TV pad; wired Ethernet or Wi-Fi). A Pi 2 runs
@@ -54,11 +57,16 @@ set -euo pipefail
 die() { echo "setup: $*" >&2; exit 1; }
 
 [ "$EUID" -eq 0 ] || die "run with sudo"
-USAGE="usage: sudo $0 CHANNEL(1-254) SERVER [--readonly] [--no-console | --console] [--ir[=GPIO]] [--display=TYPE] [--buttons[=CHUP,CHDOWN[,INFO]]] [--power-button[=GPIO]]"
-CH="${1:-}"
-SERVER="${2:-}"
-[[ "$CH" =~ ^[0-9]+$ ]] && (( CH >= 1 && CH <= 254 )) || die "$USAGE"
-[[ "$SERVER" =~ ^[A-Za-z0-9._-]+$ ]] || die "$USAGE"
+USAGE="usage: sudo $0 [CHANNEL(1-254) SERVER] [--readonly] [--no-console | --console] [--ir[=GPIO]] [--display=TYPE] [--buttons[=CHUP,CHDOWN[,INFO]]] [--power-button[=GPIO]]"
+CH=""
+SERVER=""
+if [ -n "${1:-}" ] && [[ "$1" != --* ]]; then     # CHANNEL SERVER given
+    CH="$1"
+    SERVER="${2:-}"
+    [[ "$CH" =~ ^[0-9]+$ ]] && (( CH >= 1 && CH <= 254 )) || die "$USAGE"
+    [[ "$SERVER" =~ ^[A-Za-z0-9._-]+$ ]] || die "$USAGE"
+    shift 2
+fi
 READONLY=0
 NOCONSOLE=""          # 1: hide the console, 0: show it again, "": leave as it is
 IRPIN=""              # GPIO of an IR receiver (--ir)
@@ -66,7 +74,7 @@ DISP=""               # 7-segment display (--display): tm1637, ht16k33, max7219,
 DISPPINS=""
 BUTTONS=""            # GPIOs of push buttons on the box (--buttons): CH+,CH-[,INFO], or none
 POWERPIN=""           # GPIO of a shutdown button (--power-button), or none
-for arg in "${@:3}"; do
+for arg in "$@"; do
     case "$arg" in
         --readonly)   READONLY=1 ;;
         --no-console) NOCONSOLE=1 ;;
@@ -100,7 +108,14 @@ BOOT=/boot/firmware
 CFG="$BOOT/config.txt"
 CMDLINE="$BOOT/cmdline.txt"
 MODEL="$(tr -d '\0' < /proc/device-tree/model)"
-echo "setup: $MODEL, channel $CH from $SERVER"
+if [ -z "$CH" ]; then                  # left out: keep what tvchannel.conf has
+    [ -f "$BOOT/tvchannel.conf" ] || die "first time on this box: give the channel and server. $USAGE"
+    CH="$(sed -nE 's/^CHANNEL="?([0-9]+).*/\1/p' "$BOOT/tvchannel.conf" | tail -n 1)"
+    SERVER="$(sed -nE 's/^SERVER="?([A-Za-z0-9._-]+).*/\1/p' "$BOOT/tvchannel.conf" | tail -n 1)"
+    CH="${CH:-1}"
+    echo "setup: keeping tvchannel.conf's channel and server"
+fi
+echo "setup: $MODEL, channel $CH from ${SERVER:-(no server)}"
 
 # --- packages -------------------------------------------------------------
 apt-get update
@@ -272,7 +287,9 @@ install -m 644 "$HERE/tvchannel.service" /etc/systemd/system/tvchannel.service
 CONF="$BOOT/tvchannel.conf"
 [ -f "$CONF" ] || cp "$HERE/tvchannel.conf" "$CONF"
 sed -i -E "s/^CHANNEL=.*/CHANNEL=${CH}/" "$CONF"
-if grep -qE '^SERVER=' "$CONF"; then
+if [ -z "$SERVER" ]; then
+    :                                  # none in tvchannel.conf (CH_ addresses only): leave it
+elif grep -qE '^SERVER=' "$CONF"; then
     sed -i -E "s/^SERVER=.*/SERVER=${SERVER}/" "$CONF"
 else
     printf '\nSERVER=%s\n' "$SERVER" >> "$CONF"
@@ -308,5 +325,5 @@ if [ "$READONLY" -eq 1 ]; then
     echo "setup: overlay filesystem enabled (takes effect after reboot)"
 fi
 
-echo "setup: done. Reboot to start channel $CH (http://$SERVER:$((8000 + CH))/):  sudo reboot"
+echo "setup: done. Reboot to start it:  sudo reboot"
 echo "setup: logs:  journalctl -u tvchannel -f"
