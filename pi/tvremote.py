@@ -79,6 +79,44 @@ def streamurl(conf, n):
     return url
 
 
+def validchannels(conf):
+    """The channels a typed number may tune to: CHANNELS if it's set, else the
+    server's lineup, plus channels with their own address (CH_N) either way.
+    None when it can't be known (no CHANNELS and the lineup unreachable):
+    then any number is allowed, so a box is never locked out."""
+    listed = [int(n) for n in re.findall(r"\d+", conf.get("CHANNELS", ""))]
+    if not listed:
+        if not conf.get("SERVER"):
+            return set(mapped(conf)) or None
+        try:
+            url = f"http://{conf['SERVER']}:5004/lineup.json"
+            with urllib.request.urlopen(url, timeout=5) as r:
+                listed = [int(float(c["GuideNumber"])) for c in json.load(r)]
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+    return set(listed) | set(mapped(conf))
+
+
+class ChannelCheck:
+    """Is a typed number a real channel? Asks validchannels, again (at most
+    every RECHECK seconds) when a number isn't in the list it has, so a
+    channel just added on the server works without restarting the box."""
+    RECHECK = 30.0
+
+    def __init__(self, conf, valid=False):
+        self.conf = conf
+        self.valid = validchannels(conf) if valid is False else valid
+        self.checked = time.monotonic()
+
+    def __call__(self, n):
+        if self.valid is None or n in self.valid:
+            return True
+        if time.monotonic() - self.checked >= self.RECHECK:
+            self.valid, self.checked = validchannels(self.conf), time.monotonic()
+            return self.valid is None or n in self.valid
+        return False
+
+
 def channellist(conf):
     """The channels CH+/CH- step through, in order: CHANNELS if it's set, else
     the server's lineup plus any channels with their own address."""
@@ -117,8 +155,10 @@ class Tuner:
     """What the buttons do. send(list) gives mpv a command; save(n) remembers
     the channel. Times are passed in, so this can be tried without a Pi."""
 
-    def __init__(self, channels, current, url, send, save=None, display=None):
+    def __init__(self, channels, current, url, send, save=None, display=None, check=None):
         self.channels = channels
+        self.check = check or (lambda n: True)   # is a typed number a real channel?
+        self.restore_at = None                # when the display goes back from "--" to the channel
         self.current = current
         self.previous = None
         self.url = url                    # channel number -> stream address
@@ -142,9 +182,14 @@ class Tuner:
         self.send(["script-message", "tvchannel-osd", text, f"{secs:g}"])
         self.showdisplay(text)
 
-    def tune(self, n, now):
+    def tune(self, n, now, typed=False):
         if n is None or not 1 <= n <= 254:
             self.osd(str(self.current))
+            return
+        if typed and n != self.current and not self.check(n):
+            self.refused = n
+            self.osd("--", 1.5)               # not a channel: stay where we are
+            self.restore_at = now + 1.5
             return
         if n != self.current:
             self.previous, self.current = self.current, n
@@ -190,12 +235,15 @@ class Tuner:
     def commit(self, now):
         n = int(self.digits)
         self.digits = ""
-        self.tune(n, now)
+        self.tune(n, now, typed=True)
 
     def tick(self, now):
         """Called often: tunes a typed number after the pause; remembers the channel."""
         if self.digits and now - self.digits_at >= DIGIT_WAIT:
             self.commit(now)
+        if self.restore_at is not None and now >= self.restore_at and not self.digits:
+            self.restore_at = None
+            self.showdisplay(str(self.current))
         if self.current != self.saved and now - self.tuned_at >= SAVE_AFTER:
             self.save(self.current)
             self.saved = self.current
@@ -411,12 +459,18 @@ def tvtune(argv):
 
     def send(cmd):                        # unlike the remote's, a failure here is an error
         sock.sendall((json.dumps({"command": cmd}) + "\n").encode())
-    tuner = Tuner(channels, current, url, send, savechannel)
+    check = ChannelCheck(conf) if want.isdigit() else None
+    tuner = Tuner(channels, current, url, send, savechannel, check=check)
     now = time.monotonic()
     if want in ("up", "down"):
         tuner.step(+1 if want == "up" else -1, now)
     elif want.isdigit() and 1 <= int(want) <= 254:
-        tuner.tune(int(want), now)
+        tuner.tune(int(want), now, typed=True)
+        if getattr(tuner, "refused", None) == int(want):
+            sock.close()
+            print(f"tvtune: there's no channel {want} (not in the server's lineup, CHANNELS or a CH_{want} line)",
+                  file=sys.stderr)
+            return 1
     else:
         print(f"tvtune: {argv[0]!r} isn't a channel number (1-254), up or down", file=sys.stderr)
         return 2
@@ -456,7 +510,7 @@ def main(argv):
             print(f"tvremote: showing the channel on a {type(display).__name__} display", flush=True)
     except Exception as ex:
         print(f"tvremote: no 7-segment display ({conf.get('DISPLAY')}): {ex}", flush=True)
-    tuner = Tuner(channels, current, url, mpvsender(), savechannel, display)
+    tuner = Tuner(channels, current, url, mpvsender(), savechannel, display, ChannelCheck(conf))
     presses = Presses(loadkeys())
     print(f"tvremote: channels {' '.join(map(str, channels))}; on {current}; "
           f"{len(presses.learned)} learned buttons", flush=True)
