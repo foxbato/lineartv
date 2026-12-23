@@ -1257,14 +1257,22 @@ def mkclips(channel, day, timeslot, segtable, reuse=None, logos=None):
                       + str(timeslot) + "-segment-" + str(clipnum).zfill(4) + ".ts")
         if seg[0] == "black":
             key = ("black", seg[2].replace(" ", ""))
+            recipe = resumekey(key)
+            if resumed(outputfile, recipe):
+                made.append(outputfile)
+                if reuse is not None:
+                    reuse[key] = outputfile
+                continue
             if reuse is not None and key in reuse and os.path.exists(reuse[key]):
                 try:
                     os.link(reuse[key], outputfile)
                 except OSError:
                     shutil.copyfile(reuse[key], outputfile)
                 made.append(outputfile)
+                keepkey(outputfile, recipe)
             elif mkblack(outputfile, getlen(seg[2].replace(" ", ""))):
                 made.append(outputfile)
+                keepkey(outputfile, recipe)
                 if reuse is not None:
                     reuse[key] = outputfile
             else:
@@ -1285,6 +1293,17 @@ def mkclips(channel, day, timeslot, segtable, reuse=None, logos=None):
         key = (seg[1], seg[2].replace(" ", ""),
                (logo["path"], logo["at"], logo["w"], logo["x"], logo["y"], logo["secs"]) if logo else None, audio, gain,
                comp)
+        clipinfo = getclipinfo(seg[1])
+        sourcepath = clipinfo[1] if clipinfo else None
+        if sourcepath and os.path.isfile(sourcepath) and seg[1] not in _WIDE:
+            _WIDE[seg[1]] = widemode(seg[1])
+        recipe = (resumekey(("clip", clipcachekey(seg, key, clipinfo, _WIDE[seg[1]])))
+                  if sourcepath and os.path.isfile(sourcepath) else None)
+        if resumed(outputfile, recipe):
+            made.append(outputfile)
+            if reuse is not None:
+                reuse[key] = outputfile
+            continue
         if reuse is not None and key in reuse and os.path.exists(reuse[key]):
             try:
                 os.link(reuse[key], outputfile)
@@ -1292,14 +1311,11 @@ def mkclips(channel, day, timeslot, segtable, reuse=None, logos=None):
                 shutil.copyfile(reuse[key], outputfile)     # filesystem without hard links
             reuse["_count"] = reuse.get("_count", 0) + 1
             made.append(outputfile)
+            keepkey(outputfile, recipe)
             continue
-        clipinfo = getclipinfo(seg[1])
-        sourcepath = clipinfo[1]
         if not sourcepath or not os.path.isfile(sourcepath):
             print(f"mkclips: ERROR: {seg[0]} #{seg[1]}: file missing ({sourcepath}); left out")
             continue
-        if seg[1] not in _WIDE:
-            _WIDE[seg[1]] = widemode(seg[1])
         cached = None
         if _CLIPCACHE["dir"]:
             ck = clipcachekey(seg, key, clipinfo, _WIDE[seg[1]])
@@ -1315,6 +1331,7 @@ def mkclips(channel, day, timeslot, segtable, reuse=None, logos=None):
                     pass
                 _CLIPCACHE["hits"] += 1
                 made.append(outputfile)
+                keepkey(outputfile, recipe)
                 if reuse is not None:
                     reuse[key] = outputfile
                 continue
@@ -1335,6 +1352,7 @@ def mkclips(channel, day, timeslot, segtable, reuse=None, logos=None):
         if mkpart(sourcepath, outputfile, starttime, endtime, oset, nr, cropw, croph, cropx, cropy, logo,
                   _WIDE[seg[1]], audio, gain):
             made.append(outputfile)
+            keepkey(outputfile, recipe)
             if reuse is not None:
                 reuse[key] = outputfile
             if cached:                                   # kept for the next build
@@ -1360,6 +1378,83 @@ def _dropfailed(outputfile, what):
     except OSError as ex:
         print(f"mkclips: WARNING: couldn't remove the failed {os.path.basename(outputfile)}: {ex}")
     print(f"mkclips: ERROR: {what} couldn't be cut; left out (filler takes its time)", flush=True)
+
+
+# Resuming a build: every clip cut gets DAY-...ts.key beside it, the recipe it
+# was cut from. A later build of the same day reuses a clip whose name and
+# recipe both match. The recipe includes this program's own code, so a clip
+# cut by an older version is always cut again.
+_RESUME = {"made": set(), "kept": 0, "keyed": 0}
+_CODEID = []
+
+
+def resumekey(what):
+    import hashlib
+    if what is None or (isinstance(what, tuple) and what[-1] is None):
+        return None
+    if not _CODEID:
+        try:
+            with open(os.path.abspath(__file__), "rb") as f:
+                _CODEID.append(hashlib.sha1(f.read()).hexdigest())
+        except OSError:
+            _CODEID.append("?")
+    return hashlib.sha1(repr((_CODEID[0], what)).encode()).hexdigest()
+
+
+def resumed(outputfile, recipe):
+    """A clip left by an earlier build of this day with the same recipe: kept.
+    Anything else at this name is removed, so it's cut fresh."""
+    if os.path.lexists(outputfile):
+        try:
+            with open(outputfile + ".key") as f:
+                same = recipe is not None and f.read().strip() == recipe
+        except OSError:
+            same = False
+        if same and cliplen(outputfile) > 0:
+            _RESUME["made"].add(outputfile)
+            _RESUME["kept"] += 1
+            return True
+        for f in (outputfile, outputfile + ".key"):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+    return False
+
+
+def keepkey(outputfile, recipe):
+    _RESUME["made"].add(outputfile)
+    if recipe is None:
+        return
+    try:
+        with open(outputfile + ".key.tmp", "w") as f:
+            f.write(recipe + "\n")
+        os.replace(outputfile + ".key.tmp", outputfile + ".key")
+        _RESUME["keyed"] += 1
+    except OSError:
+        pass
+
+
+def dropstale(tempdir, day):
+    """Before the join: clips in the temp folder this build didn't make or keep
+    (left by an earlier build) would be joined too, so they go."""
+    gone = 0
+    for f in glob.glob(os.path.join(tempdir, day + "-*-segment-*.ts")):
+        if f not in _RESUME["made"]:
+            for g in (f, f + ".key"):
+                try:
+                    os.remove(g)
+                except OSError:
+                    pass
+            gone += 1
+    for f in glob.glob(os.path.join(tempdir, day + "-*-segment-*.ts.key")):
+        if not os.path.exists(f[:-4]):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+    if gone:
+        print(f"buildday: removed {gone} unused clips left from an earlier build")
 
 
 _CLIPLEN = {}
@@ -1465,7 +1560,8 @@ def mkstream(channel, day, cleanup=False):
         return False
     os.replace(tmpfile, outfile)
     if cleanup:
-        for f in glob.glob(os.path.join(tempdir, day + "-*-segment-*.ts")):
+        for f in glob.glob(os.path.join(tempdir, day + "-*-segment-*.ts")) + \
+                glob.glob(os.path.join(tempdir, day + "-*-segment-*.ts.key")):
             os.remove(f)
     return True
 
@@ -1686,8 +1782,17 @@ def _buildday(channel, date):
     chdir = MEDIA_ROOT + "/ch" + chanstr(channel)
     tempdir = chdir + "/temp"
     os.makedirs(tempdir, exist_ok=True)
-    for f in glob.glob(os.path.join(tempdir, day + "-*-segment-*.ts")):
-        os.remove(f)                                   # leftovers from an earlier build
+    # Clips left by an earlier build of this day that stopped or failed are
+    # kept: each one whose recorded recipe (DAY-...ts.key) matches what this
+    # build needs is used as it is, so a rebuild only cuts what's missing.
+    # The random choices (commercials, filler) are seeded by channel and date,
+    # so a rebuild of the same day plans the same clips. Whatever isn't used
+    # is deleted before the join.
+    random.seed(f"lineartv/{channel}/{date.isoformat()}")
+    _RESUME.update(made=set(), kept=0, keyed=0)
+    left = glob.glob(os.path.join(tempdir, day + "-*-segment-*.ts"))
+    if left:
+        print(f"buildday: {len(left)} clips left from an earlier build of {day}; matching ones are reused")
 
     chan = getchannel(channel)
     logo = logogeometry(chan) if chan else None
@@ -1816,7 +1921,9 @@ def _buildday(channel, date):
               + ads)
 
     print(f"buildday: cut {pos:.3f}s (target {DAYSECONDS}s); reused {reuse.get('_count', 0)} "
-          f"repeated clips instead of cutting them again; joining")
+          f"repeated clips instead of cutting them again"
+          + (f"; {_RESUME['kept']} clips kept from the earlier build" if _RESUME["kept"] else "") + "; joining")
+    dropstale(tempdir, day)
     ok = mkstream(channel, day, cleanup=True)
     if ok:
         writenewsslots(channel, day, [sl for sl in news if sl[0] not in nonews])
@@ -1922,6 +2029,7 @@ def buildplaylistday(channel, date, chan, day, logo):
           f"{_CLIPCACHE['made']} encoded and kept, {reuse.get('_count', 0)} repeats linked"
           + (f"; {gone} unused cached clips deleted" if gone else "") + "; joining")
     _CLIPCACHE["dir"] = None
+    dropstale(MEDIA_ROOT + "/ch" + chanstr(channel) + "/temp", day)
     return mkstream(channel, day, cleanup=True)
 
 
