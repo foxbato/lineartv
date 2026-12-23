@@ -1207,7 +1207,8 @@ _WIDE = {}            # content id -> how its pictures wider than 4:3 are fitted
 # for CLIPCACHE_DAYS are deleted at the end of each build.
 CLIPCACHE_DAYS = 7
 CLIPCACHE_VERSION = 1
-_CLIPCACHE = {"dir": None, "hits": 0, "made": 0}
+_CLIPCACHE = {"dir": None, "hits": 0, "made": 0, "used": set()}
+_LOOPINFO = {}        # channel -> (loop.json's identity, its length): the streamer's
 
 
 def clipcachekey(seg, key, clipinfo, wide):
@@ -1223,13 +1224,14 @@ def clipcachekey(seg, key, clipinfo, wide):
     return hashlib.sha1(repr(what).encode()).hexdigest()
 
 
-def pruneclipcache(cachedir, days=CLIPCACHE_DAYS):
-    """Delete cached clips not used for `days` (and stale temporary names)."""
+def pruneclipcache(cachedir, days=CLIPCACHE_DAYS, keep=None):
+    """Delete cached clips not used for `days` (and stale temporary names);
+    with keep (the cached files a playlist loop uses), every other one."""
     cutoff = time.time() - days * 86400
     gone = 0
     for f in glob.glob(os.path.join(cachedir, "*")):
         try:
-            if f.endswith(".part") or os.stat(f).st_mtime < cutoff:
+            if f.endswith(".part") or (f not in keep if keep is not None else os.stat(f).st_mtime < cutoff):
                 os.remove(f)
                 gone += 1
         except OSError:
@@ -1330,6 +1332,7 @@ def mkclips(channel, day, timeslot, segtable, reuse=None, logos=None):
                 except OSError:
                     pass
                 _CLIPCACHE["hits"] += 1
+                _CLIPCACHE["used"].add(cached)
                 made.append(outputfile)
                 keepkey(outputfile, recipe)
                 if reuse is not None:
@@ -1360,6 +1363,7 @@ def mkclips(channel, day, timeslot, segtable, reuse=None, logos=None):
                     os.link(outputfile, cached + ".part")
                     os.replace(cached + ".part", cached)
                     _CLIPCACHE["made"] += 1
+                    _CLIPCACHE["used"].add(cached)
                 except OSError as ex:
                     print(f"mkclips: note: couldn't keep {os.path.basename(outputfile)} in the clip cache: {ex}")
         else:
@@ -1728,7 +1732,7 @@ def buildday(channel, date):
     import fcntl
     chdir = MEDIA_ROOT + "/ch" + chanstr(channel)
     os.makedirs(chdir + "/temp", exist_ok=True)
-    day = DAYNAMES[date.weekday()]
+    day = _dayname(channel, date)
     lock = open(f"{chdir}/temp/.build-{day}.lock", "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1778,7 +1782,7 @@ def _buildday(channel, date):
     _LOUD.clear()
     _STREAMS.clear()
     week = date.isocalendar()[1]
-    day = DAYNAMES[date.weekday()]
+    day = _dayname(channel, date)
     chdir = MEDIA_ROOT + "/ch" + chanstr(channel)
     tempdir = chdir + "/temp"
     os.makedirs(tempdir, exist_ok=True)
@@ -1799,7 +1803,7 @@ def _buildday(channel, date):
     if logo:
         print(f"buildday: logo {os.path.basename(logo['path'])} for {logo['secs']:g}s once per programme")
     if playlist.isplaylist(chan):
-        return buildplaylistday(channel, date, chan, day, logo)
+        return buildplaylistloop(channel, chan, day, logo)
     items = getdayschedule(channel, date)
     print(f"buildday: channel {channel}, {date} (week {week}, {day}): {len(items)} scheduled items")
 
@@ -1983,54 +1987,96 @@ def fmtsecs(t):
     return f"{t // 3600:02d}:{t % 3600 // 60:02d}:{t % 60:02d}"
 
 
-def buildplaylistday(channel, date, chan, day, logo):
-    """A playlist channel's day: its clips back to back from where the
-    timeline puts this date (see playlist.py), no commercials or filler.
-    Lengths are measured from what was actually cut, so the day ends on
-    midnight to within a frame."""
-    plan = playlist.airings(channel, date, chan)
-    print(f"buildday: channel {channel}, {date} ({day}): playlist, "
-          f"{playlist.ORDERS[playlist.playorder(chan)]}, {playlist.describe(channel)}; "
-          f"{len(plan)} clips today")
-    if not plan:
+def buildplaylistloop(channel, chan, day, logo):
+    """A playlist channel's loop: every clip of its list once, back to back
+    (no commercials or filler), joined into chNNN/loop.ts, which the stream
+    plays round and round. chNNN/loop.json records where each clip sits, from
+    what was actually cut, and the list's signature, so the nightly build
+    knows when the list has changed. The clips stay in the channel's clip
+    cache, so a change to the list only encodes what's new."""
+    cl = playlist.clips(channel, fresh=True)
+    seq = playlist.looporder(channel, chan, len(cl))
+    sig = playlist.signature(channel, chan)
+    print(f"buildday: channel {channel}: playlist loop, {playlist.ORDERS[playlist.playorder(chan)]}, "
+          f"{playlist.describe(channel)}")
+    if not cl:
         print("buildday: ERROR: the playlist has nothing playable (empty list, or its files are missing)")
         return False
-    pos, reuse = 0.0, {}
+    pos, reuse, index = 0.0, {}, []
     cachedir = MEDIA_ROOT + "/ch" + chanstr(channel) + "/cache"
     os.makedirs(cachedir, exist_ok=True)
-    _CLIPCACHE.update(dir=cachedir, hits=0, made=0)
-    for i, a in enumerate(plan):
-        c = a["clip"]
-        want = a["start"] + a["length"] - pos          # to where this clip should end, from what's cut
-        if want < FRAME / 2:
-            continue
+    _CLIPCACHE.update(dir=cachedir, hits=0, made=0, used=set())
+    for i, k in enumerate(seq):
+        c = cl[k]
         cid = c["id"] if c["kind"] == "content" else virtualid(c["path"])
-        whole = a["offset"] < 1e-6 and abs(a["length"] - c["length"]) < 1e-6 and i < len(plan) - 1
-        # a whole clip is cut at its own parts, the same every day, so its cached
-        # copy is used; only the day's last clip is fitted to midnight
-        parts = c["parts"] if whole else playlist.slice_parts(c["parts"], a["offset"], want)
-        segtable = [["show" if c["kind"] == "content" else "clip", cid, f"{lo:.3f}-{hi:.3f}"] for lo, hi in parts]
+        segtable = [["show" if c["kind"] == "content" else "clip", cid, f"{lo:.3f}-{hi:.3f}"] for lo, hi in c["parts"]]
         logos = {}
-        if logo and a["length"] >= logo["secs"] + 10:
-            # the same spot every time this clip airs, so its cached copy stays good
+        if logo and c["length"] >= logo["secs"] + 10:
+            # the same spot every time, so its cached copy stays good
             spot = picklogo([["show"] + seg[1:] for seg in segtable], logo["secs"],   # folder clips too
                             random.Random(f"{channel}/{c['key']}/{segtable[0][2]}"))
-            logos = {k: dict(logo, at=at) for k, at in spot.items()}
+            logos = {n: dict(logo, at=at) for n, at in spot.items()}
         made = mkclips(channel, day, f"p{i:05d}", segtable, reuse, logos)
-        pos += sum(cliplen(f) for f in made)
+        got = sum(cliplen(f) for f in made)
         title = c["showtitle"] + (f" - {c['episodetitle']}" if c["episodetitle"] else "")
-        print(f"buildday: {int(a['start']) // 3600:02d}:{int(a['start']) % 3600 // 60:02d}:"
-              f"{int(a['start']) % 60:02d} {title}" + (f" (from {a['offset']:.0f}s)" if a["offset"] > 0.5 else ""))
-    if DAYSECONDS - pos > FRAME / 2:                   # a missing file: black to midnight
-        made = mkclips(channel, day, "p99999", planblack(DAYSECONDS - pos), reuse)
-        pos += sum(cliplen(f) for f in made)
-    gone = pruneclipcache(cachedir)
-    print(f"buildday: cut {pos:.3f}s (target {DAYSECONDS}s); {_CLIPCACHE['hits']} clips from the clip cache, "
+        if got <= 0:
+            print(f"buildday: WARNING: {title} couldn't be cut; left out of the loop")
+            continue
+        index.append({"key": c["key"], "start": round(pos, 6), "length": round(got, 6)})
+        print(f"buildday: {fmtsecs(pos)} {title}", flush=True)
+        pos += got
+    if not index:
+        print("buildday: ERROR: none of the playlist's clips could be cut")
+        _CLIPCACHE["dir"] = None
+        return False
+    # kept: every cached clip this loop uses, including ones whose copy came from an earlier build
+    inodes = set()
+    for f in glob.glob(os.path.join(MEDIA_ROOT + "/ch" + chanstr(channel) + "/temp", day + "-*-segment-*.ts")):
+        try:
+            inodes.add(os.stat(f).st_ino)
+        except OSError:
+            pass
+    keep = set(_CLIPCACHE["used"])
+    for f in glob.glob(os.path.join(cachedir, "*.ts")):
+        try:
+            if os.stat(f).st_ino in inodes:
+                keep.add(f)
+        except OSError:
+            pass
+    gone = pruneclipcache(cachedir, keep=keep)
+    print(f"buildday: loop {fmtsecs(pos)} long, {len(index)} clips; {_CLIPCACHE['hits']} from the clip cache, "
           f"{_CLIPCACHE['made']} encoded and kept, {reuse.get('_count', 0)} repeats linked"
-          + (f"; {gone} unused cached clips deleted" if gone else "") + "; joining")
+          + (f"; {gone} cached clips no longer in the list deleted" if gone else "") + "; joining")
     _CLIPCACHE["dir"] = None
     dropstale(MEDIA_ROOT + "/ch" + chanstr(channel) + "/temp", day)
-    return mkstream(channel, day, cleanup=True)
+    if not mkstream(channel, day, cleanup=True):
+        return False
+    _, jsonpath = playlist.loopfiles(channel, MEDIA_ROOT)
+    with open(jsonpath + ".tmp", "w") as f:
+        json.dump({"version": 1, "length": round(pos, 6), "signature": sig,
+                   "order": playlist.playorder(chan), "built": datetime.now().isoformat(timespec="seconds"),
+                   "clips": index}, f)
+    os.replace(jsonpath + ".tmp", jsonpath)
+    _LOOPINFO.pop(int(channel), None)
+    return True
+
+
+def loopuptodate(channel, chan=None):
+    """Is the channel's loop built, and built from its list as it is now?"""
+    chan = chan or getchannel(channel)
+    idx = playlist.loopindex(channel, MEDIA_ROOT)
+    return bool(idx) and os.path.exists(playlist.loopfiles(channel, MEDIA_ROOT)[0]) \
+        and idx.get("signature") == playlist.signature(channel, chan)
+
+
+def _dayname(channel, date, chan=False):
+    """The temp/output name of a build: the weekday, or 'loop' for a playlist channel."""
+    if chan is False:
+        try:
+            chan = getchannel(channel)
+        except Exception:
+            chan = None
+    return "loop" if playlist.isplaylist(chan) else DAYNAMES[date.weekday()]
 
 
 def _buildjobs():
@@ -2102,8 +2148,22 @@ def _nightlychannels(channels, today):
     for channel in channels:
         # one channel's failure mustn't stop the others getting tomorrow's file
         try:
-            schedule.regenerate_if_due(channel, today)
             chdir = MEDIA_ROOT + "/ch" + chanstr(channel)
+            chan = getchannel(channel)
+            if playlist.isplaylist(chan):
+                # one loop file, played round and round: built again only when the list changed
+                if loopuptodate(channel, chan):
+                    print(f"nightly: channel {channel}: playlist loop up to date, nothing to build", flush=True)
+                elif not buildday(channel, today):
+                    raise RuntimeError("the playlist loop wasn't built")
+                for d in DAYNAMES:                         # day files from before it played a loop
+                    old = f"{chdir}/{d}.ts"
+                    if os.path.exists(old) and os.path.exists(playlist.loopfiles(channel, MEDIA_ROOT)[0]):
+                        os.remove(old)
+                        print(f"nightly: deleted {old} (the channel plays its loop)")
+                print(f"nightly: channel {channel} done", flush=True)
+                continue
+            schedule.regenerate_if_due(channel, today)
             if not os.path.exists(f"{chdir}/{DAYNAMES[today.weekday()]}.ts"):
                 if not buildday(channel, today):
                     raise RuntimeError(f"today's file ({today}) wasn't built")
@@ -2387,6 +2447,35 @@ def servechannels(poll=60):
             halt(ch)
 
 
+LOOP_EPOCH = datetime(playlist.EPOCH.year, playlist.EPOCH.month, playlist.EPOCH.day)   # local midnight
+
+
+def _loopplan(channel):
+    """(loop.ts, its length) when the channel plays a playlist loop, else None.
+    A playlist channel whose loop isn't built yet plays its day files."""
+    loopts, loopjson = playlist.loopfiles(channel, MEDIA_ROOT)
+    if not os.path.exists(loopts):
+        return None
+    try:
+        if not playlist.isplaylist(getchannel(channel)):
+            return None
+    except Exception:
+        pass                                  # the database unreachable: the loop file decides
+    try:
+        st = os.stat(loopjson)
+        ident = (st.st_ino, st.st_mtime_ns)
+    except OSError:
+        return None
+    got = _LOOPINFO.get(int(channel))
+    if not got or got[0] != ident:
+        idx = playlist.loopindex(channel, MEDIA_ROOT)
+        if not idx:
+            return None
+        got = (ident, float(idx["length"]))
+        _LOOPINFO[int(channel)] = got
+    return loopts, got[1]
+
+
 def streamchannel(channel, dest=None, stop=None):
     """Play a channel's day files live, in step with the system clock.
 
@@ -2426,53 +2515,67 @@ def streamchannel(channel, dest=None, stop=None):
     donenews = set()                         # (day file, slot start)s already dealt with
 
     while not stop.is_set():
-        now = datetime.now()
-        daystart = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        midnight = daystart + timedelta(days=1)
-        dayfile = f"{chdir}/{DAYNAMES[now.weekday()]}.ts"
-
-        duration = gettime(dayfile) if os.path.exists(dayfile) else None
-        if duration is None:
-            print(f"{tag}: {dayfile} missing or unreadable, retrying in 30s", flush=True)
-            stop.wait(30)
-            continue
-
-        # Take the clock again right before launching, so the ~0.2s ffprobe
-        # above isn't counted. The seek itself takes ~50ms on a 24h file.
-        now = datetime.now()
-        offset = (now - daystart).total_seconds()
-        untilmidnight = (midnight - now).total_seconds()
-        if offset >= duration - 1 or untilmidnight < 0.5:
-            # file is shorter than 24h, or it's the last instant of the day
-            print(f"{tag}: nothing left in {dayfile}, waiting {untilmidnight:.1f}s for midnight", flush=True)
-            stop.wait(max(untilmidnight, 0) + 0.05)
-            continue
-
-        # News slots: at a slot's start play the newest newscast instead of the
-        # day file (whose commercials there stay as the stand-in); otherwise
-        # run the day file only up to the next slot.
-        slots = newsslots(dayfile)
-        source, runfor, seek = dayfile, untilmidnight, offset
-        for sl in slots:
-            key = (dayfile, sl["start"])
-            if key in donenews or not (sl["start"] - 0.5 <= offset < sl["start"] + sl["length"] - 1):
+        loop = _loopplan(channel)
+        if loop:
+            # a playlist channel: its loop file round and round, positioned by the clock
+            dayfile, length = loop
+            now = datetime.now()
+            offset = (now - LOOP_EPOCH).total_seconds() % length
+            runfor = length - offset
+            if runfor < 0.5:                  # the last instant of the loop: start it again
+                stop.wait(runfor + 0.05)
                 continue
-            donenews.add(key)
-            if offset - sl["start"] > 2.0:
-                break                         # came in partway: let the stand-in play
-            item = latestnews(channel)
-            if item:
-                source, seek = item, 0.0
-                runfor = min(sl["start"] + sl["length"] - offset, untilmidnight)
-                print(f"{tag}: news slot at {fmtsecs(sl['start'])}: {os.path.basename(item)}", flush=True)
-            else:
-                print(f"{tag}: news slot at {fmtsecs(sl['start'])}: no newscast new enough, the commercials play",
-                      flush=True)
-            break
-        if source == dayfile:
-            upcoming = [sl["start"] for sl in slots if sl["start"] > offset + 0.5 and (dayfile, sl["start"]) not in donenews]
-            if upcoming:
-                runfor = min(runfor, min(upcoming) - offset)   # stop on the slot's first frame
+            source, seek = dayfile, offset
+            print(f"{tag}: {os.path.basename(dayfile)} from {fmtsecs(offset)} of {fmtsecs(length)} -> {dest}",
+                  flush=True)
+        else:
+            now = datetime.now()
+            daystart = now.replace(hour=0, minute=0, second=0, microsecond=0)
+            midnight = daystart + timedelta(days=1)
+            dayfile = f"{chdir}/{DAYNAMES[now.weekday()]}.ts"
+
+            duration = gettime(dayfile) if os.path.exists(dayfile) else None
+            if duration is None:
+                print(f"{tag}: {dayfile} missing or unreadable, retrying in 30s", flush=True)
+                stop.wait(30)
+                continue
+
+            # Take the clock again right before launching, so the ~0.2s ffprobe
+            # above isn't counted. The seek itself takes ~50ms on a 24h file.
+            now = datetime.now()
+            offset = (now - daystart).total_seconds()
+            untilmidnight = (midnight - now).total_seconds()
+            if offset >= duration - 1 or untilmidnight < 0.5:
+                # file is shorter than 24h, or it's the last instant of the day
+                print(f"{tag}: nothing left in {dayfile}, waiting {untilmidnight:.1f}s for midnight", flush=True)
+                stop.wait(max(untilmidnight, 0) + 0.05)
+                continue
+
+            # News slots: at a slot's start play the newest newscast instead of the
+            # day file (whose commercials there stay as the stand-in); otherwise
+            # run the day file only up to the next slot.
+            slots = newsslots(dayfile)
+            source, runfor, seek = dayfile, untilmidnight, offset
+            for sl in slots:
+                key = (dayfile, sl["start"])
+                if key in donenews or not (sl["start"] - 0.5 <= offset < sl["start"] + sl["length"] - 1):
+                    continue
+                donenews.add(key)
+                if offset - sl["start"] > 2.0:
+                    break                         # came in partway: let the stand-in play
+                item = latestnews(channel)
+                if item:
+                    source, seek = item, 0.0
+                    runfor = min(sl["start"] + sl["length"] - offset, untilmidnight)
+                    print(f"{tag}: news slot at {fmtsecs(sl['start'])}: {os.path.basename(item)}", flush=True)
+                else:
+                    print(f"{tag}: news slot at {fmtsecs(sl['start'])}: no newscast new enough, the commercials play",
+                          flush=True)
+                break
+            if source == dayfile:
+                upcoming = [sl["start"] for sl in slots if sl["start"] > offset + 0.5 and (dayfile, sl["start"]) not in donenews]
+                if upcoming:
+                    runfor = min(runfor, min(upcoming) - offset)   # stop on the slot's first frame
 
         cmd = ['ffmpeg', '-hide_banner', '-loglevel', 'warning', '-nostats',
                '-progress', 'pipe:1', '-stats_period', '1',
@@ -2482,10 +2585,10 @@ def streamchannel(channel, dest=None, stop=None):
                # insurance: repeat the decoder setup (SPS/PPS) at every keyframe
                # so a player tuning in mid-stream can start at the next one
                '-bsf:v', 'dump_extra=freq=keyframe',
-               '-t', f"{runfor:.3f}",          # stop exactly at midnight (or the next news slot)
+               '-t', f"{runfor:.3f}",          # stop exactly at midnight (or the next news slot, or the loop's end)
                '-output_ts_offset', f"{time.monotonic() - epoch + tsmargin:.3f}",
                '-f', 'mpegts', dest]
-        if source == dayfile:
+        if source == dayfile and not loop:
             print(f"{tag}: {dayfile} from {now:%H:%M:%S.%f}"[:-3] + f" -> {dest}", flush=True)
         started = time.monotonic()
         playing = _fileid(dayfile)

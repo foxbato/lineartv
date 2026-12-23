@@ -542,6 +542,24 @@ def playlistpanel(c, pickfolder=""):
                     for sid, t in db("SELECT id, title FROM shows ORDER BY title"))
     state = (f'<p><b>{e(_locked(PL.describe, n))}</b>, {PL.ORDERS[PL.playorder(c)]}.</p>' if PL.isplaylist(c) else
              '<p class="warn">This channel is scheduled, so it isn\'t playing this list: set Channel type to playlist above.</p>')
+    if PL.isplaylist(c):
+        idx = PL.loopindex(n)
+        built = os.path.exists(PL.loopfiles(n)[0]) and idx
+        try:
+            current = bool(built) and idx.get("signature") == _locked(PL.signature, n, c)
+        except Exception:
+            current = None
+        if not built:
+            loop = ('<span class="warn">The loop isn\'t built yet</span> (the nightly build makes it; until then the '
+                    'channel plays any day files it has).')
+        else:
+            h, m = int(idx["length"] // 3600), int(idx["length"] % 3600 // 60)
+            loop = (f'Loop: {len(idx["clips"])} clips, {h}h {m:02d}m, built {e(idx.get("built", "?").replace("T", " "))}; '
+                    + ('up to date.' if current else
+                       '<span class="warn">the list has changed since</span>: the nightly build makes it again, or build it now.'
+                       if current is False else 'couldn\'t check whether the list has changed.'))
+        state += (f'<form method="post" action="/channel/{n}/playlist" class="row"><input type="hidden" name="action" '
+                  f'value="build"><span>{loop}</span><button class="small">Build the loop now</button></form>')
     return f"""<h2>Playlist</h2><div class="panel">{state}{table}
 <form method="post" action="/channel/{n}/playlist" class="row"><input type="hidden" name="action" value="add"><input type="hidden" name="kind" value="item">
 <label>Library item #<input name="ref" class="xs" required></label><button class="go">Add item</button>
@@ -553,8 +571,10 @@ def playlistpanel(c, pickfolder=""):
 <a class="btn" href="/browse?dirs=1&back={q(f'/channel/{n}?pickfolder=1')}">Browse…</a></span></label><button class="go">Add folder</button></form>
 <p class="dim small">The clips play back to back, over and over: no time slots, commercials or filler. Items and episodes
 play their programme parts (any breaks marked in them are skipped); folder files play whole, and files added
-to a folder later join in by themselves. Each day carries on where the day before stopped; a change shows from
-the next day built, or rebuild today's from the <a href="/day/{n}">lineup</a> page.</p></div>"""
+to a folder later join in by themselves. The whole list is built once into one loop file that plays round and
+round, through midnight, positioned by the clock; nothing is built again until the list (or the channel's logo,
+audio or picture settings) changes. The nightly build notices a change and builds the loop again; only clips
+it hasn't got are encoded. After a change to an item itself (its parts or crop), build the loop now.</p></div>"""
 
 
 def post_channel_playlist(r, n):
@@ -564,6 +584,11 @@ def post_channel_playlist(r, n):
     elif action in ("remove", "up", "down"):
         fn = PL.remove if action == "remove" else (lambda ch, x: PL.move(ch, x, -1 if action == "up" else 1))
         ok, out, _ = call(fn, int(n), r.f("entry"))
+    elif action == "build":
+        jid = startjob(f"Build channel {n}'s playlist loop",
+                       ["playout.py", "build", str(int(n)), datetime.now().date().isoformat()],
+                       backurl=f"/channel/{n}")
+        raise Redirect(f"/job/{jid}")
     else:
         ok, out = False, "unknown action"
     back(f"/channel/{n}", ok, out, "Playlist saved.")

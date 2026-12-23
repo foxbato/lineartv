@@ -11,12 +11,15 @@ A channel's list (the playlist table) is made of entries, each one of:
 Library items play their programme parts back to back (any breaks marked
 in them are skipped); folder files play whole.
 
-The clips run on one continuous timeline counted from EPOCH, so each day
-carries on exactly where the day before stopped (a clip that crosses
-midnight continues in the next day's file) and rebuilding a day gives the
-same day again. Shuffled, the order is reshuffled every time the list comes
-round, the same way every time. Changing the list moves the timeline: the
-channel carries on from wherever that lands.
+The whole list is built once into one file, chNNN/loop.ts, which plays
+round and round on one continuous timeline counted from EPOCH: where the
+channel is at any moment is (time since EPOCH) mod (the loop's length), so
+it runs straight through midnight and nothing is built again until the
+list changes. chNNN/loop.json says where each clip sits in the file (from
+what was actually cut) and which version of the list it was built from.
+Shuffled, the list is shuffled once, the same way every time, and that
+order is what the loop holds. Changing the list moves the timeline: the
+channel carries on from wherever that lands in the new loop.
 """
 import json
 import os
@@ -26,6 +29,7 @@ import subprocess
 import time
 from datetime import date as _date
 
+import lineartv
 from lineartv import dbquery, dbexec, getchannel, tstofloat
 
 EPOCH = _date(2000, 1, 3)            # a Monday; day 0 of every playlist's timeline
@@ -33,7 +37,8 @@ KINDS = ("item", "show", "folder")
 ORDERS = {"order": "in order", "shuffle": "shuffled"}
 VIDEO_EXTS = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".m2ts", ".mpg", ".mpeg", ".vob",
               ".wmv", ".webm", ".flv", ".3gp"}
-DAY = 86400                          # seconds in a day file (tests shrink it)
+DAY = 86400                          # seconds in a day (tests shrink it)
+MEDIA_ROOT = None                    # where chNNN/loop.json is; None: lineartv's
 GUIDE_MIN = 60                       # guide entries: clips shorter than this join the one before
 CACHE = os.path.join(os.path.expanduser("~"), ".cache", "lineartv", "playlist-files.json")
 _MEMO = {}                           # channel -> (time, clips): the list expanded, for a minute
@@ -246,45 +251,97 @@ def clips(channel, fresh=False):
     return out
 
 
-# --- the timeline ------------------------------------------------------------------
-def _cycle(channel, n, count, order):
+# --- the loop and its timeline --------------------------------------------------
+def looporder(channel, chan, count):
+    """The order the clips go into the loop: the list's, or one fixed shuffle."""
     idx = list(range(count))
-    if order == "shuffle":
-        random.Random(f"playlist/{channel}/{n}").shuffle(idx)
+    if playorder(chan) == "shuffle":
+        random.Random(f"playlist/{channel}/0").shuffle(idx)
     return idx
+
+
+# channel settings that don't change what's in the loop
+_NOT_IN_LOOP = {"name", "number", "enabled", "rf", "notes", "callsign", "bumperset", "newsdir", "newsmaxage",
+                "onceaday"}
+
+
+def signature(channel, chan=None):
+    """A fingerprint of everything the loop is built from: the clips in order
+    (their files, sizes and dates, and parts) and the channel's settings. A
+    loop.json with another one is out of date."""
+    import hashlib
+    chan = chan or getchannel(channel) or {}
+    cl = clips(channel, fresh=True)
+    files = []
+    for k in looporder(channel, chan, len(cl)):
+        c = cl[k]
+        try:
+            st = os.stat(c["path"])
+            stamp = (st.st_size, int(st.st_mtime))
+        except OSError:
+            stamp = None
+        files.append((c["key"], [(round(a, 3), round(b, 3)) for a, b in c["parts"]], stamp))
+    settings = sorted((k, repr(v)) for k, v in chan.items() if k not in _NOT_IN_LOOP)
+    return hashlib.sha1(repr((files, settings)).encode()).hexdigest()
+
+
+def loopfiles(channel, root=None):
+    d = f"{root or MEDIA_ROOT or lineartv.MEDIA_ROOT}/ch{int(channel):03d}"
+    return d + "/loop.ts", d + "/loop.json"
+
+
+def loopindex(channel, root=None):
+    """loop.json: {'length', 'signature', 'clips': [{'key', 'start', 'length'}]}, or None."""
+    try:
+        with open(loopfiles(channel, root)[1]) as f:
+            idx = json.load(f)
+        return idx if idx.get("length", 0) > 0 and idx.get("clips") else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _looptable(channel, chan):
+    """[(start, length, clip)] round the loop, and its length: from loop.json
+    when there is one (what was actually cut), else from the clips' own
+    lengths (the loop it would be)."""
+    cl = clips(channel)
+    idx = loopindex(channel)
+    if idx:
+        bykey = {c["key"]: c for c in cl}
+        table = [(x["start"], x["length"], bykey.get(x["key"])) for x in idx["clips"]]
+        table = [t for t in table if t[2] is not None] if any(t[2] for t in table) else []
+        if table:
+            return table, float(idx["length"])
+    table, pos = [], 0.0
+    for k in looporder(channel, chan, len(cl)):
+        table.append((pos, cl[k]["length"], cl[k]))
+        pos += cl[k]["length"]
+    return table, pos
 
 
 def airings(channel, date, chan=None):
     """What plays on a date: [{'start', 'length', 'clip', 'offset'}], start in
     seconds from midnight, offset into the clip's programme time. Fills the
     whole day (empty if the list has nothing playable)."""
+    import bisect
     chan = chan or getchannel(channel)
-    cl = clips(channel)
-    total = sum(c["length"] for c in cl)
-    if total < 1:
+    table, total = _looptable(channel, chan)
+    if total < 1 or not table:
         return []
-    order = playorder(chan)
+    starts = [t[0] for t in table]
     t0 = (date - EPOCH).days * float(DAY)
-    n = int(t0 // total)
-    pos = t0 - n * total                    # where today starts in cycle n
-    seq = _cycle(channel, n, len(cl), order)
-    k, acc = 0, 0.0
-    while acc + cl[seq[k]]["length"] <= pos:
-        acc += cl[seq[k]]["length"]
-        k += 1
-    offset = pos - acc
+    pos = t0 % total                        # where today starts in the loop
+    k = max(0, bisect.bisect_right(starts, pos) - 1)
+    offset = pos - table[k][0]
     out, t = [], 0.0
     while t < DAY - 1e-6:
-        c = cl[seq[k]]
-        length = min(c["length"] - offset, DAY - t)
+        start, cliplength, c = table[k]
+        length = min(cliplength - offset, DAY - t)
         if length > 1e-3:
             out.append({"start": t, "length": length, "clip": c, "offset": offset})
-        t += length
+        t += max(length, 0.0)
         offset = 0.0
-        k += 1
-        if k == len(seq):
-            n += 1
-            seq, k = _cycle(channel, n, len(cl), order), 0
+        k = (k + 1) % len(table)
     return out
 
 
