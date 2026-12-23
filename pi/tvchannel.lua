@@ -8,10 +8,13 @@
 -- tvremote.py changes channels through mpv's control socket:
 --   script-message tvchannel-tune URL        play this stream instead
 --   script-message tvchannel-osd TEXT [SECS]  show TEXT top-right (the channel number)
+--   script-message tvchannel-standby on|off   standby: the stream stops and the
+--                                             screen goes black (no bars); tuning wakes it
 --
 -- Options (--script-opts-append=tvchannel-NAME=VALUE):
 --   stream  the channel's address
 --   bars    the image shown meanwhile
+--   black   the image shown in standby (default: black.png next to bars)
 --   retry   seconds between checks (default 5)
 --   start   seconds a channel has to start playing before it gets the bars (default 8)
 --   stall   seconds the picture may stand still before the bars (default 10)
@@ -22,12 +25,13 @@
 
 local stream = mp.get_opt("tvchannel-stream")
 local bars = mp.get_opt("tvchannel-bars")
+local black = mp.get_opt("tvchannel-black") or (bars or ""):gsub("[^/]*$", "black.png")
 local every = tonumber(mp.get_opt("tvchannel-retry") or "") or 5
 local startwait = tonumber(mp.get_opt("tvchannel-start") or "") or 8
 local stallwait = tonumber(mp.get_opt("tvchannel-stall") or "") or 10
 local MINBYTES = 50000  -- a check counts the stream as back once this much arrives in 3 s
 
-local showing = nil     -- "stream" or "bars": what mpv was last told to play
+local showing = nil     -- "stream", "bars" or "off" (standby): what mpv was last told to play
 local checking = false
 local loadedat = 0      -- when the stream was last loaded
 local lastpos = nil     -- its playback position, and when that last moved
@@ -38,7 +42,8 @@ local function load(what)
     if what == "stream" then
         loadedat, lastpos, movedat = mp.get_time(), nil, nil
     end
-    mp.commandv("loadfile", what == "stream" and stream or bars, "replace")
+    local file = (what == "stream" and stream) or (what == "off" and black) or bars
+    mp.commandv("loadfile", file, "replace")
 end
 
 local function back()
@@ -114,6 +119,20 @@ end
 
 mp.register_script_message("tvchannel-osd", function(text, secs)
     showtext(text or "", secs)
+end)
+
+mp.register_script_message("tvchannel-standby", function(state)
+    if state == "on" and showing ~= "off" then
+        mp.msg.warn("tvchannel: standby")
+        if osd_timer then
+            osd_timer:kill()
+        end
+        osd:remove()
+        load("off")
+    elseif state == "off" and showing == "off" then
+        mp.msg.warn("tvchannel: on again")
+        load("stream")
+    end
 end)
 
 mp.register_script_message("tvchannel-tune", function(url)

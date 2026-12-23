@@ -43,10 +43,11 @@
 #   --buttons=CHUP,CHDOWN       other GPIOs, e.g. --buttons=5,6
 #   --buttons=CHUP,CHDOWN,INFO  a third button showing the channel number
 #   --buttons=none              take them out again
-# --power-button adds a button on GPIO 3 (pin 5, GND on pin 6) that shuts
-# the Pi down cleanly; pressed again, it starts the Pi back up. (Only GPIO 3
-# can start it up, and that pin is the I2C one an ht16k33 display uses.)
-#   --power-button=GPIO         another pin (shuts down only)
+# --power-button adds a POWER button on GPIO 26 (pin 37, GND on pin 39): it
+# puts the box in standby (the picture goes black, the display dark, the
+# stream stops) and back on. The Pi itself keeps running: nothing shuts down.
+# A remote's POWER button does the same (teach it with tvremote.py --learn).
+#   --power-button=GPIO         another pin
 #   --power-button=none         take it out again
 set -euo pipefail
 
@@ -81,7 +82,7 @@ for arg in "${@:3}"; do
         --buttons=*)  BUTTONS="${arg#--buttons=}"
                       [ "$BUTTONS" = none ] || [[ "$BUTTONS" =~ ^[0-9]+,[0-9]+(,[0-9]+)?$ ]] \
                           || die "--buttons=CHUP,CHDOWN[,INFO] as GPIO numbers, e.g. --buttons=5,6 (or none)" ;;
-        --power-button)   POWERPIN=3 ;;
+        --power-button)   POWERPIN=26 ;;
         --power-button=*) POWERPIN="${arg#--power-button=}"
                           [ "$POWERPIN" = none ] || { [[ "$POWERPIN" =~ ^[0-9]+$ ]] && (( POWERPIN <= 27 )); } \
                               || die "--power-button=GPIO: a GPIO number, 0-27 (or none)" ;;
@@ -90,7 +91,7 @@ for arg in "${@:3}"; do
 done
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-for f in tvchannel.sh tvchannel.service tvchannel.conf tvchannel.lua colorbars.png tvremote.py tvremote.service tvdisplay.py; do
+for f in tvchannel.sh tvchannel.service tvchannel.conf tvchannel.lua colorbars.png black.png tvremote.py tvremote.service tvdisplay.py; do
     [ -f "$HERE/$f" ] || die "missing $f next to setup.sh"
 done
 
@@ -182,7 +183,7 @@ checkpin() {   # checkpin GPIO WHAT
     [ -z "$hit" ] || die "$2 on GPIO $1: that pin is the ${hit}'s; pick another"
 }
 if [ -n "$BUTTONS" ]; then
-    sed -i -E '/^dtoverlay=gpio-key,.*label=tv-/d' "$CFG"
+    sed -i -E '/^dtoverlay=gpio-key,.*label=tv-(chup|chdown|info)$/d' "$CFG"
     if [ "$BUTTONS" = none ]; then
         echo "setup: buttons on the box taken out (from the next boot)"
     else
@@ -200,24 +201,25 @@ if [ -n "$BUTTONS" ]; then
     fi
 fi
 if [ -n "$POWERPIN" ]; then
-    sed -i -E '/^dtoverlay=gpio-shutdown/d' "$CFG"
+    # (gpio-shutdown: what an earlier setup.sh used, which shut the Pi down)
+    sed -i -E '/^dtoverlay=gpio-shutdown/d; /^dtoverlay=gpio-key,.*label=tv-power$/d' "$CFG"
     if [ "$POWERPIN" = none ]; then
         echo "setup: power button taken out (from the next boot)"
     else
         checkpin "$POWERPIN" "the power button"
-        if [ "$POWERPIN" = 3 ]; then
-            addline "dtoverlay=gpio-shutdown"
-            echo "setup: power button on GPIO 3: press to shut down, press again to start (from the next boot)"
-        else
-            addline "dtoverlay=gpio-shutdown,gpio_pin=${POWERPIN}"
-            echo "setup: power button on GPIO $POWERPIN: press to shut down (only GPIO 3 can start the Pi up again)"
-        fi
+        # 116 = KEY_POWER; logind is told to ignore it (below), tvremote makes it standby
+        addline "dtoverlay=gpio-key,gpio=${POWERPIN},active_low=1,gpio_pull=up,keycode=116,label=tv-power"
+        echo "setup: power button on GPIO $POWERPIN: standby on/off (from the next boot)"
     fi
 fi
-# drop [all] headings left with nothing under them at the end of config.txt
-while [ -s "$CFG" ] && { [ "$(tail -n 1 "$CFG")" = "[all]" ] || [ -z "$(tail -n 1 "$CFG")" ]; }; do
-    sed -i '$ d' "$CFG"
-done
+# drop [all] headings left with nothing under them, and the blank lines before them
+awk '{ l[NR] = $0 } END {
+        for (i = 1; i <= NR; i++) {
+            if (l[i] == "[all]") { j = i + 1; while (j <= NR && l[j] == "") j++
+                                   if (j > NR || l[j] ~ /^\[/) { drop[i] = 1; for (k = i - 1; k >= 1 && l[k] == "" && !drop[k]; k--) drop[k] = 1 } }
+        }
+        for (i = 1; i <= NR; i++) if (!drop[i]) print l[i]
+     }' "$CFG" > "$CFG.tmp" && cat "$CFG.tmp" > "$CFG" && rm -f "$CFG.tmp"
 
 # the display's bus (its tvchannel.conf lines are written further down)
 [ "$DISP" = "ht16k33" ] && { grep -qE '^dtparam=i2c_arm=on' "$CFG" || addline "dtparam=i2c_arm=on"; }
@@ -254,7 +256,11 @@ done
 
 install -m 755 "$HERE/tvchannel.sh" /usr/local/bin/tvchannel.sh
 install -d -m 755 /usr/local/share/tvchannel
-install -m 644 "$HERE/tvchannel.lua" "$HERE/colorbars.png" /usr/local/share/tvchannel/
+install -m 644 "$HERE/tvchannel.lua" "$HERE/colorbars.png" "$HERE/black.png" /usr/local/share/tvchannel/
+# POWER keys (a button on the box, a remote) mean standby here, never a shutdown
+install -d -m 755 /etc/systemd/logind.conf.d
+printf '[Login]\nHandlePowerKey=ignore\nHandlePowerKeyLongPress=ignore\nHandleSuspendKey=ignore\n' \
+    > /etc/systemd/logind.conf.d/tvchannel.conf
 install -m 755 "$HERE/tvremote.py" /usr/local/bin/tvremote.py
 ln -sf /usr/local/bin/tvremote.py /usr/local/bin/tvtune         # sudo tvtune 12 | up | down
 install -m 644 "$HERE/tvdisplay.py" /usr/local/bin/tvdisplay.py

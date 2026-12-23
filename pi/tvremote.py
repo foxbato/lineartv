@@ -38,9 +38,10 @@ SAVE_AFTER = 10.0      # seconds on a channel before it's remembered (no writes 
 REPEAT_GAP = 0.25      # an IR code again within this is the button still held, not a new press
 HOLD_REPEAT = 0.5      # CH+/CH- held this long starts repeating
 
-ACTIONS = ("1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "chup", "chdown", "ok", "last", "info")
+ACTIONS = ("1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "chup", "chdown", "ok", "last", "info", "power")
 LEARN_NAMES = {"chup": "CH+ (channel up)", "chdown": "CH- (channel down)", "ok": "OK / Enter",
-               "last": "LAST / Recall (previous channel)", "info": "INFO / Display"}
+               "last": "LAST / Recall (previous channel)", "info": "INFO / Display",
+               "power": "POWER (standby: picture and display off)"}
 
 # keys the kernel or a keyboard already reports
 KEYMAP = {**{f"KEY_{d}": d for d in "0123456789"}, **{f"KEY_NUMERIC_{d}": d for d in "0123456789"},
@@ -49,7 +50,8 @@ KEYMAP = {**{f"KEY_{d}": d for d in "0123456789"}, **{f"KEY_NUMERIC_{d}": d for 
           "KEY_CHANNELDOWN": "chdown", "KEY_PAGEDOWN": "chdown", "KEY_DOWN": "chdown",
           "KEY_ENTER": "ok", "KEY_KPENTER": "ok", "KEY_OK": "ok", "KEY_SELECT": "ok",
           "KEY_LAST": "last", "KEY_PREVIOUS": "last", "KEY_BACK": "last", "KEY_BACKSPACE": "last",
-          "KEY_INFO": "info", "KEY_I": "info", "KEY_EPG": "info"}
+          "KEY_INFO": "info", "KEY_I": "info", "KEY_EPG": "info",
+          "KEY_POWER": "power", "KEY_SLEEP": "power", "KEY_STANDBY": "power"}
 
 
 def readconf():
@@ -159,6 +161,7 @@ class Tuner:
         self.channels = channels
         self.check = check or (lambda n: True)   # is a typed number a real channel?
         self.restore_at = None                # when the display goes back from "--" to the channel
+        self.standby = False                  # POWER pressed: picture and display off
         self.current = current
         self.previous = None
         self.url = url                    # channel number -> stream address
@@ -206,7 +209,24 @@ class Tuner:
             i = chans.index(later[0] if direction > 0 else later[-1]) if later else (0 if direction > 0 else -1)
         self.tune(chans[i], now)
 
+    def power(self, on, now):
+        """Standby (on=False) or back on: the player stops the stream and shows
+        black; the display goes dark. Nothing else changes, so it's instant."""
+        self.standby = not on
+        self.digits = ""
+        self.restore_at = None
+        self.send(["script-message", "tvchannel-standby", "off" if on else "on"])
+        if on:
+            self.osd(str(self.current))
+        else:
+            self.showdisplay("")
+
     def press(self, action, now):
+        if action == "power":
+            self.power(self.standby, now)
+            return
+        if self.standby:                      # only POWER does anything in standby
+            return
         if action.isdigit():
             if len(self.digits) >= MAX_DIGITS:
                 self.digits = ""
@@ -550,8 +570,10 @@ def main(argv):
                 n = int(open(STATE).read().strip())
             except (OSError, ValueError):
                 n = None
-            if n and n != tuner.current:
-                tuner.previous, tuner.current, tuner.saved = tuner.current, n, n
+            if n and (n != tuner.current or tuner.standby):
+                if n != tuner.current:
+                    tuner.previous, tuner.current, tuner.saved = tuner.current, n, n
+                tuner.standby = False         # tuning wakes the player from standby
                 tuner.showdisplay(str(n))
 
 
