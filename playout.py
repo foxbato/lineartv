@@ -416,7 +416,8 @@ def getscan(sourcepath):
     the pulldown flags applied, pulldown repeats a field in about 2 frames of
     5, true interlaced video doesn't. A progressive file at 50/60 frames a
     second is never pulldown: film in it is whole frames held 2 and 3 times,
-    already right for 59.94, which inverse telecine would break (stutter).
+    already right for 59.94, which inverse telecine would break (stutter);
+    nor is anything that isn't 29.97 (25, 24, 23.976 fps).
     Remembered per file."""
     if sourcepath in _SCAN:
         return _SCAN[sourcepath]
@@ -432,7 +433,9 @@ def getscan(sourcepath):
     at = 0.2 * (gettime(sourcepath) or 0)
 
     def idet(filters):
-        result = subprocess.run(['ffmpeg', '-nostdin', '-ss', f"{at:.1f}", '-i', sourcepath, "-filter:v", filters,
+        sw = swdecoder(sourcepath)
+        result = subprocess.run(['ffmpeg', '-nostdin', *(['-c:v', sw] if sw else []), '-ss', f"{at:.1f}",
+                                 '-i', sourcepath, "-filter:v", filters,
                                  "-frames:v", "600", "-an", '-f', "null", "-"], capture_output=True, text=True)
         # ffmpeg can print the summary more than once (a first, empty one when the
         # filters are set up again): the one that counted the most frames is it
@@ -447,8 +450,13 @@ def getscan(sourcepath):
     # interlaced or progressive: the frames as they are. Repeated fields: with
     # the DVD's pulldown flags applied (repeatfields), which is what shows soft
     # pulldown, but which also weaves progressive frames into combed-looking ones.
-    if not flagged and fps >= 40:
-        repeats = 0.0                         # 50/60p: no pulldown to undo
+    if (not flagged and fps >= 40) or (fps and not 29.0 <= fps <= 30.1):
+        # 50/60p: no pulldown to undo. And 3:2 pulldown only makes 29.97 out of
+        # film: a 25 fps (or 24/23.976) source is never pulldown, and
+        # repeatfields on frames without field flags weaves them into combed
+        # ones that look like repeats (an AV1 25p clip came out as "film", and
+        # the film filters then gave no picture at all)
+        repeats = 0.0
     else:
         _, rep = idet("repeatfields,idet")
         repeats = (rep[1] + rep[2]) / max(1, sum(rep)) if rep else 0.0
@@ -1242,6 +1250,14 @@ def _mkpart(inputfile, outputfile, start, end, frames, samples, filters, track, 
     """Returns True, False, or "encoder" when the (GPU) encoder couldn't start."""
     encoder = encoder or VIDEO_ENCODER
     cmd = ['ffmpeg', '-hide_banner', '-nostdin', '-y']
+    if not decoder:
+        sw = swdecoder(inputfile)
+        if sw is False:
+            print(f"mkpart FAILED for {inputfile}: its video is AV1, and this ffmpeg has no software AV1 decoder "
+                  f"(libdav1d or libaom-av1), so no picture would come out")
+            return False
+        if sw:
+            cmd += ['-c:v', sw]
     if decoder:
         cmd += ['-hwaccel', 'cuda', '-c:v', decoder]
         if deepcolor(inputfile):
@@ -1289,6 +1305,20 @@ def _mkpart(inputfile, outputfile, start, end, frames, samples, filters, track, 
         print("mkpart FAILED for", inputfile)
         print("\n".join(stderr.splitlines()[-20:]))
         return "encoder" if _encoderfailed(encoder, stderr) else False
+    # ffmpeg can finish "successfully" with no picture (a video decoder that
+    # can't decode it, the audio going through): the frames are counted
+    got = countframes(outputfile)
+    if not got:
+        print(f"mkpart FAILED for {inputfile}: the clip came out with no video frames")
+        print("\n".join(l for l in stderr.splitlines()[-12:] if l.strip()))
+        return False
+    try:
+        short = end - start > float(gettime(inputfile)) - start + PAD_SECS / 2   # the source itself ends early
+    except (TypeError, ValueError):
+        short = True
+    if got != frames and not short:
+        print(f"mkpart FAILED for {inputfile}: the clip came out {got} frames, not {frames}")
+        return False
     return True
 
 
@@ -1498,6 +1528,13 @@ def mkclips(channel, day, timeslot, segtable, reuse=None, logos=None):
             cdir = _CLIPCACHE["dir"] or (sharedcachedir() if seg[0] in SHARED_TYPES and not logo else None)
             cached = os.path.join(cdir, ck + ".ts") if cdir and ck else None
             job["cached"] = cached
+            if cached and os.path.exists(cached) and not cliplen(cached) > 0:
+                print(f"mkclips: a cached clip for {os.path.basename(outputfile)} has no video frames; "
+                      f"cutting it again")
+                try:
+                    os.remove(cached)
+                except OSError:
+                    pass
             if cached and os.path.exists(cached):
                 _linkclip(cached, outputfile)
                 try:
@@ -1878,6 +1915,35 @@ def dropstale(tempdir, day):
 _CLIPLEN = {}
 
 
+def countframes(path):
+    """Video frames in a cut clip (0 if it has none or can't be read)."""
+    n = cliplen(path)
+    return round(n / FRAME) if n else 0
+
+
+_SWDEC = {}
+_DECODERS = []
+
+
+def swdecoder(inputfile):
+    """The software decoder to name for a file's video, when ffmpeg's own
+    default can't decode it: AV1 needs libdav1d (or libaom-av1); ffmpeg's
+    built-in av1 decoder only works through hardware, and gives no picture
+    otherwise. None: ffmpeg's default; False: AV1 with no software decoder."""
+    if inputfile not in _SWDEC:
+        out = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+                              'stream=codec_name', '-of', 'csv=p=0', str(inputfile)],
+                             capture_output=True, text=True).stdout.strip().split("\n")[0].strip(",")
+        if out != "av1":
+            _SWDEC[inputfile] = None
+        else:
+            if not _DECODERS:
+                d = subprocess.run(['ffmpeg', '-hide_banner', '-decoders'], capture_output=True, text=True).stdout
+                _DECODERS.append({l.split()[1] for l in d.splitlines() if len(l.split()) > 1})
+            _SWDEC[inputfile] = next((x for x in ("libdav1d", "libaom-av1") if x in _DECODERS[0]), False)
+    return _SWDEC[inputfile]
+
+
 def cliplen(path):
     """Exact length of a cut clip in seconds, from its video frame count
     (every clip is 59.94 constant frame rate). Remembered per file, so a
@@ -1904,8 +1970,8 @@ def _cliplen(path):
         line = line.strip().rstrip(',')
         if line.isdigit():
             return int(line) * FRAME
-    print(f"cliplen: couldn't count frames in {path}, using its duration")
-    return gettime(path) or 0.0
+    print(f"cliplen: couldn't count frames in {path} (no video in it?): treated as broken")
+    return 0.0
 
 
 def create_ffmpeg_list(directory, output_filename, pattern, durations=False):
