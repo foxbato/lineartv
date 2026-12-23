@@ -135,7 +135,7 @@ exec mpv --no-config \
     --ao=alsa --audio-device="$AUDIODEV" --audio-channels=stereo "${AUDIOOPT[@]}" \
     --osd-level=0 --no-osc --no-input-default-bindings --input-terminal=no \
     --msg-level=all=warn "${NETOPT[@]}" \
-    --idle=yes --image-display-duration=inf \
+    --idle=yes --force-window=yes --image-display-duration=inf \
     --input-ipc-server="${RUNTIME_DIRECTORY:-/tmp}/mpv.sock" \
     --script="$SHARE/tvchannel.lua" \
     --script-opts-append=tvchannel-stream="$URL" \

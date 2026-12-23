@@ -23,6 +23,12 @@
 -- sends nothing, so mpv never reports an error: without the start and stall
 -- watchdogs the last picture would just freeze.
 
+local utils = require "mp.utils"
+
+-- keep mpv's picture open even with nothing loaded, so the Linux console
+-- never shows through (in standby, or if a file can't be opened)
+mp.set_property("force-window", "yes")
+
 local stream = mp.get_opt("tvchannel-stream")
 local bars = mp.get_opt("tvchannel-bars")
 local black = mp.get_opt("tvchannel-black") or (bars or ""):gsub("[^/]*$", "black.png")
@@ -37,12 +43,20 @@ local loadedat = 0      -- when the stream was last loaded
 local lastpos = nil     -- its playback position, and when that last moved
 local movedat = nil
 
+-- black for standby: black.png if it's there, else one drawn by mpv itself
+local function blackscreen()
+    if black ~= "" and utils.file_info(black) then
+        return black
+    end
+    return "av://lavfi:color=c=black:s=720x480:r=1"
+end
+
 local function load(what)
     showing = what
     if what == "stream" then
         loadedat, lastpos, movedat = mp.get_time(), nil, nil
     end
-    local file = (what == "stream" and stream) or (what == "off" and black) or bars
+    local file = (what == "stream" and stream) or (what == "off" and blackscreen()) or bars
     mp.commandv("loadfile", file, "replace")
 end
 
