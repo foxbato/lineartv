@@ -960,6 +960,23 @@ _GPUSEM = threading.Semaphore(GPU_JOBS)
 _TL = threading.local()       # per clip being cut: its composite filter
 
 
+_BIG = {}
+
+
+def _bigframes(inputfile):
+    """Is the file's video bigger than HD (e.g. 4K)? Remembered per file."""
+    if inputfile not in _BIG:
+        out = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+                              'stream=width,height', '-of', 'csv=p=0', str(inputfile)],
+                             capture_output=True, text=True).stdout.strip().split("\n")[0]
+        try:
+            w, h = (int(x) for x in out.split(",")[:2])
+            _BIG[inputfile] = w * h > 1920 * 1088
+        except ValueError:
+            _BIG[inputfile] = False
+    return _BIG[inputfile]
+
+
 def _compfilter():
     return _TL.__dict__["comp"] if "comp" in _TL.__dict__ else _COMPOSITE["filter"]
 
@@ -1038,9 +1055,19 @@ def mkpart(inputfile, outputfile, starttime, endtime, offset, nr, cropw, croph, 
     while i < len(attempts):
         dec, enc = attempts[i]
         if dec:
-            with _GPUSEM:                     # GPU decoding one (GPU_JOBS) at a time
+            # GPU decoding GPU_JOBS at a time. A clip that finds the GPU busy
+            # decodes on the CPU instead of waiting (same picture), unless its
+            # frames are bigger than HD: those are too slow on the CPU, so it waits.
+            if not _GPUSEM.acquire(blocking=False):
+                if not _bigframes(inputfile):
+                    i += 1                    # straight to the software attempt
+                    continue
+                _GPUSEM.acquire()
+            try:
                 ok = _mkpart(inputfile, outputfile, start, end, frames, samples, filters, track, vtrack, upmix,
                              logo, dec, enc)
+            finally:
+                _GPUSEM.release()
         else:
             ok = _mkpart(inputfile, outputfile, start, end, frames, samples, filters, track, vtrack, upmix, logo,
                          dec, enc)
