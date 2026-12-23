@@ -212,8 +212,9 @@ class Tuner:
                 self.digits = ""
             self.digits += action
             self.digits_at = now
-            # entered from the right, shifting left as more come: 1, 12, 123
-            shown = self.digits
+            # entered from the right, shifting left as more come, dashes for the
+            # digits still to come: --1, -12, 123
+            shown = "-" * (MAX_DIGITS - len(self.digits)) + self.digits
             self.osd(shown, DIGIT_WAIT + 1)
             if len(self.digits) == MAX_DIGITS:
                 self.commit(now)
