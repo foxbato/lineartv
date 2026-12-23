@@ -920,6 +920,7 @@ def videopick(inputfile):
 # and has no B-frames, so the copies join cleanly. "h264_nvenc" (GPU) or
 # "libx264" (CPU: a little smaller for the same quality, much slower).
 VIDEO_ENCODER = os.environ.get("LINEARTV_VIDEO_ENCODER", "h264_nvenc")
+CPU_ENCODER = "libx264"       # used for a clip when the GPU encoder can't start
 VIDEO_ENC = {
     "h264_nvenc": ['-c:v', 'h264_nvenc', '-preset', 'slow', '-profile:v', 'high', '-rc', 'vbr', '-cq', '19',
                    '-b:v', '0', '-g', '20', '-bf', '0', '-pix_fmt', 'yuv420p'],
@@ -968,15 +969,27 @@ def mkpart(inputfile, outputfile, starttime, endtime, offset, nr, cropw, croph, 
     decoder = (pickdecoder(inputfile)
                if end - start >= GPU_MIN_SECS and getscan(inputfile) != "film" else None)
     began = time.time()
-    for attempt in ((decoder, None) if decoder else (None,)):
-        ok = _mkpart(inputfile, outputfile, start, end, frames, samples, filters, track, vtrack, upmix, logo, attempt)
-        if ok:
+    attempts = [(decoder, VIDEO_ENCODER)] if decoder else []
+    attempts.append((None, VIDEO_ENCODER))
+    i = 0
+    while i < len(attempts):
+        dec, enc = attempts[i]
+        ok = _mkpart(inputfile, outputfile, start, end, frames, samples, filters, track, vtrack, upmix, logo,
+                     dec, enc)
+        if ok is True:
             took = time.time() - began
             if took > max(15.0, 2.0 * (end - start)):        # unusually slow: say so, to find out why
                 print(f"mkpart: note: {end - start:.1f}s clip of {os.path.basename(inputfile)} took {took:.0f}s")
             return True
-        if attempt:
-            print(f"mkpart: WARNING: GPU decoding ({attempt}) failed for {inputfile}; trying again with software decoding")
+        if ok == "encoder" and enc != CPU_ENCODER:
+            # the GPU's encoder couldn't start (its memory full, say): software
+            # decoding wouldn't help, so this clip is encoded on the CPU instead
+            print(f"mkpart: WARNING: the GPU encoder ({enc}) couldn't start for {os.path.basename(inputfile)}; "
+                  f"encoding this clip on the CPU ({CPU_ENCODER})", flush=True)
+            attempts = attempts[:i + 1] + [(None, CPU_ENCODER)]
+        elif dec:
+            print(f"mkpart: WARNING: GPU decoding ({dec}) failed for {inputfile}; trying again with software decoding")
+        i += 1
     return False
 
 
@@ -1089,7 +1102,20 @@ def deepcolor(inputfile):
     return _DEEP[inputfile]
 
 
-def _mkpart(inputfile, outputfile, start, end, frames, samples, filters, track, vtrack, upmix, logo, decoder):
+# ffmpeg's words when the GPU encoder couldn't be opened at all (out of GPU
+# memory, no free encoder session, no GPU): the clip itself is fine
+NVENC_FAILED = ("CreateInputBuffer failed", "OpenEncodeSessionEx failed", "No capable devices found",
+                "Cannot load libnvidia-encode", "Cannot load libcuda", "Cannot init CUDA", "nvEncodeAPI")
+
+
+def _encoderfailed(enc, stderr):
+    return enc.endswith("_nvenc") and any(w in stderr for w in NVENC_FAILED)
+
+
+def _mkpart(inputfile, outputfile, start, end, frames, samples, filters, track, vtrack, upmix, logo, decoder,
+            encoder=None):
+    """Returns True, False, or "encoder" when the (GPU) encoder couldn't start."""
+    encoder = encoder or VIDEO_ENCODER
     cmd = ['ffmpeg', '-hide_banner', '-nostdin', '-y']
     if decoder:
         cmd += ['-hwaccel', 'cuda', '-c:v', decoder]
@@ -1116,7 +1142,7 @@ def _mkpart(inputfile, outputfile, start, end, frames, samples, filters, track, 
     cmd += [
         '-af', f"{upmix}aresample=48000," + (SCRAMBLE_AUDIO + "," if scramble else "")
                + f"apad,atrim=end_sample={samples},asetpts=PTS-STARTPTS",
-        *VIDEO_ENC[VIDEO_ENCODER], *SD_COLOR_TAGS,
+        *VIDEO_ENC[encoder], *SD_COLOR_TAGS,
         '-c:a', 's302m', '-ac', '2', '-strict', '-2',     # PCM: see mkstream
         '-aspect', ar, '-muxdelay', '0', '-muxpreload', '0',
         outputfile,
@@ -1134,13 +1160,14 @@ def _mkpart(inputfile, outputfile, start, end, frames, samples, filters, track, 
     if result.returncode != 0:
         print("mkpart FAILED for", inputfile)
         print("\n".join(result.stderr.splitlines()[-20:]))
-        return False
+        return "encoder" if _encoderfailed(encoder, result.stderr) else False
     return True
 
 
-def mkblack(outputfile, length):
+def mkblack(outputfile, length, encoder=None):
     """A clip of black with silence, `length` seconds (whole frames), in the
     same format as every other clip (720x480 59.94, PCM stereo 48 kHz)."""
+    encoder = encoder or VIDEO_ENCODER
     frames = max(1, round(length / FRAME))
     samples = round(frames * FRAME * 48000)
     cmd = ['ffmpeg', '-hide_banner', '-nostdin', '-y',
@@ -1149,7 +1176,7 @@ def mkblack(outputfile, length):
            '-map', '0:v', '-map', '1:a',
            '-vf', f'format=yuv420p,{SD_COLOR},setpts=PTS-STARTPTS', '-frames:v', str(frames),
            '-af', f"atrim=end_sample={samples},asetpts=PTS-STARTPTS",
-           *VIDEO_ENC[VIDEO_ENCODER], *SD_COLOR_TAGS,
+           *VIDEO_ENC[encoder], *SD_COLOR_TAGS,
            '-c:a', 's302m', '-ac', '2', '-strict', '-2',
            '-aspect', ar, '-muxdelay', '0', '-muxpreload', '0', outputfile]
     os.makedirs(os.path.dirname(outputfile), exist_ok=True)
@@ -1163,6 +1190,9 @@ def mkblack(outputfile, length):
     if result.returncode != 0:
         print("mkblack FAILED")
         print("\n".join(result.stderr.splitlines()[-20:]))
+        if encoder != CPU_ENCODER and _encoderfailed(encoder, result.stderr):
+            print(f"mkblack: the GPU encoder couldn't start; making it on the CPU ({CPU_ENCODER})", flush=True)
+            return mkblack(outputfile, length, CPU_ENCODER)
         return False
     return True
 
