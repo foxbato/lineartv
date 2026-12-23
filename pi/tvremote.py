@@ -257,6 +257,7 @@ class Presses:
     def __init__(self, learned):
         self.learned = learned
         self.last = {}                    # code -> (first seen, last seen, last action time)
+        self.held = {}                    # CH+/CH- key down -> [pressed, last action, kernel repeats it]
 
     def frame(self, scancode, keyname, keyvalue, now):
         """One input report: scancode (IR) and/or a key (name, 1 down / 2 repeat / 0 up).
@@ -265,9 +266,26 @@ class Presses:
             return self._repeat(("scan", scancode), self.learned[scancode], now)
         if keyname and keyname in KEYMAP and keyvalue in (1, 2):
             action = KEYMAP[keyname]
+            if action in ("chup", "chdown"):
+                if keyvalue == 1:
+                    self.held[keyname] = [now, now, False]
+                elif keyname in self.held:
+                    self.held[keyname][2] = True      # the kernel repeats this key itself
             if keyvalue == 2:
                 return action if action in ("chup", "chdown") else None
             return action
+        if keyname and keyvalue == 0:
+            self.held.pop(keyname, None)
+        return None
+
+    def tick(self, now):
+        """CH+/CH- held on a device that doesn't repeat keys itself (buttons on
+        the box, gpio-key): repeats after HOLD_REPEAT, every 0.2 s. Returns the
+        action, or None."""
+        for keyname, h in self.held.items():
+            if not h[2] and now - h[0] >= HOLD_REPEAT and now - h[1] >= 0.2:
+                h[1] = now
+                return KEYMAP[keyname]
         return None
 
     def _repeat(self, code, action, now):
@@ -521,6 +539,9 @@ def main(argv):
             action = presses.frame(ev[0], ev[1], ev[2], now)
             if action:
                 tuner.press(action, now)
+        action = presses.tick(now)
+        if action:
+            tuner.press(action, now)
         tuner.tick(now)
         stamp = _statestamp()
         if stamp != seen:                     # tvtune changed channel: follow it

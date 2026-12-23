@@ -83,6 +83,7 @@ A channel can also play from somewhere other than the server: add `CH_50="http:/
 From the command line (or a script, or over SSH): `sudo tvtune 12`, `sudo tvtune up`, `sudo tvtune down`. The number shows on screen, the channel is remembered, and a running remote and 7-segment display follow along.
 
 - `--display=TYPE` shows the channel number on a 7-segment display, like a cable box: `tm1637` (any two GPIO pins, CLK on 23 and DIO on 24 by default, `--display=tm1637:CLK,DIO` for others), `ht16k33` (I2C) or `max7219` (SPI, 8 digits). The wiring for each is at the top of `setup.sh`.
+- `--buttons` adds push buttons on the box: CH+ on GPIO 5 (pin 29) and CH- on GPIO 6 (pin 31), each wired from its pin to a GND pin, no resistors. Hold one to keep changing channel. `--buttons=CHUP,CHDOWN` picks other pins, `--buttons=CHUP,CHDOWN,INFO` adds an INFO button, `--buttons=none` takes them out. `--power-button` adds a button on GPIO 3 (pin 5) that shuts the Pi down cleanly and starts it again on the next press. setup.sh refuses pins the IR receiver or display already use.
 
 Settings are in `tvchannel.conf`, among them `AUDIO` for where the sound goes: `jack` (the 3.5 mm jack, the default), `hdmi`, `usb` for a USB sound card, or a card's name; `tvchannel.sh --list-audio` lists the cards.
 

@@ -36,12 +36,24 @@
 #                             (CE0), VCC 5 V (pin 2), GND
 #   --display=none            no display
 # Brightness etc.: DISPLAY_* in tvchannel.conf.
+#
+# --buttons adds push buttons on the box: CH+ on GPIO 5 (pin 29) and CH- on
+# GPIO 6 (pin 31), each wired between its pin and a GND pin (pin 30 or 34
+# for these); no resistors. Hold one to keep changing channel.
+#   --buttons=CHUP,CHDOWN       other GPIOs, e.g. --buttons=5,6
+#   --buttons=CHUP,CHDOWN,INFO  a third button showing the channel number
+#   --buttons=none              take them out again
+# --power-button adds a button on GPIO 3 (pin 5, GND on pin 6) that shuts
+# the Pi down cleanly; pressed again, it starts the Pi back up. (Only GPIO 3
+# can start it up, and that pin is the I2C one an ht16k33 display uses.)
+#   --power-button=GPIO         another pin (shuts down only)
+#   --power-button=none         take it out again
 set -euo pipefail
 
 die() { echo "setup: $*" >&2; exit 1; }
 
 [ "$EUID" -eq 0 ] || die "run with sudo"
-USAGE="usage: sudo $0 CHANNEL(1-254) SERVER [--readonly] [--no-console | --console] [--ir[=GPIO]] [--display=TYPE]"
+USAGE="usage: sudo $0 CHANNEL(1-254) SERVER [--readonly] [--no-console | --console] [--ir[=GPIO]] [--display=TYPE] [--buttons[=CHUP,CHDOWN[,INFO]]] [--power-button[=GPIO]]"
 CH="${1:-}"
 SERVER="${2:-}"
 [[ "$CH" =~ ^[0-9]+$ ]] && (( CH >= 1 && CH <= 254 )) || die "$USAGE"
@@ -51,6 +63,8 @@ NOCONSOLE=""          # 1: hide the console, 0: show it again, "": leave as it i
 IRPIN=""              # GPIO of an IR receiver (--ir)
 DISP=""               # 7-segment display (--display): tm1637, ht16k33, max7219, none
 DISPPINS=""
+BUTTONS=""            # GPIOs of push buttons on the box (--buttons): CH+,CH-[,INFO], or none
+POWERPIN=""           # GPIO of a shutdown button (--power-button), or none
 for arg in "${@:3}"; do
     case "$arg" in
         --readonly)   READONLY=1 ;;
@@ -63,6 +77,14 @@ for arg in "${@:3}"; do
                       [ -z "$DISPPINS" ] || [[ "$DISPPINS" =~ ^[0-9]+,[0-9]+$ ]] || die "--display=tm1637:CLK,DIO, e.g. tm1637:23,24" ;;
         --ir=*)       IRPIN="${arg#--ir=}"
                       [[ "$IRPIN" =~ ^[0-9]+$ ]] && (( IRPIN <= 27 )) || die "--ir=GPIO: a GPIO number, 0-27" ;;
+        --buttons)    BUTTONS=5,6 ;;
+        --buttons=*)  BUTTONS="${arg#--buttons=}"
+                      [ "$BUTTONS" = none ] || [[ "$BUTTONS" =~ ^[0-9]+,[0-9]+(,[0-9]+)?$ ]] \
+                          || die "--buttons=CHUP,CHDOWN[,INFO] as GPIO numbers, e.g. --buttons=5,6 (or none)" ;;
+        --power-button)   POWERPIN=3 ;;
+        --power-button=*) POWERPIN="${arg#--power-button=}"
+                          [ "$POWERPIN" = none ] || { [[ "$POWERPIN" =~ ^[0-9]+$ ]] && (( POWERPIN <= 27 )); } \
+                              || die "--power-button=GPIO: a GPIO number, 0-27 (or none)" ;;
         *)            die "$USAGE" ;;
     esac
 done
@@ -135,6 +157,67 @@ if [ -n "$IRPIN" ]; then
     fi
     echo "setup: IR receiver on GPIO ${IRPIN} (from the next boot); then: sudo tvremote.py --learn"
 fi
+
+# --- buttons on the box -------------------------------------------------------
+# Pins already taken: the IR receiver's, and the display's (this run's choice,
+# else what tvchannel.conf has).
+pinsinuse() {
+    local ir="$IRPIN" d="$DISP" dp="$DISPPINS" conf="$BOOT/tvchannel.conf"
+    [ -n "$ir" ] || ir="$(sed -nE 's/^dtoverlay=gpio-ir.*gpio_pin=([0-9]+).*/\1/p' "$CFG" | head -n 1)"
+    [ -n "$ir" ] || ! grep -qE '^dtoverlay=gpio-ir' "$CFG" || ir=18      # the overlay's own default
+    [ -n "$ir" ] && echo "$ir IR receiver"
+    if [ -z "$d" ] && [ -f "$conf" ]; then
+        d="$(sed -nE 's/^DISPLAY=\"?([a-z0-9]*).*/\1/p' "$conf" | tail -n 1)"
+        [ -n "$dp" ] || dp="$(sed -nE 's/^DISPLAY_PINS=\"?([0-9, ]+).*/\1/p' "$conf" | tail -n 1)"
+    fi
+    case "$d" in
+        tm1637)  for p in ${dp:-23,24}; do echo "${p//,/ }"; done | tr ' ' '\n' | grep -E '^[0-9]+$' | sed 's/$/ display/' ;;
+        ht16k33) printf '2 display (I2C)\n3 display (I2C)\n' ;;
+        max7219) printf '%s display (SPI)\n' 7 8 9 10 11 ;;
+    esac
+}
+checkpin() {   # checkpin GPIO WHAT
+    local hit
+    hit="$(pinsinuse | awk -v p="$1" '$1 == p { $1 = ""; print substr($0, 2); exit }')"
+    [ -z "$hit" ] || die "$2 on GPIO $1: that pin is the ${hit}'s; pick another"
+}
+if [ -n "$BUTTONS" ]; then
+    sed -i -E '/^dtoverlay=gpio-key,.*label=tv-/d' "$CFG"
+    if [ "$BUTTONS" = none ]; then
+        echo "setup: buttons on the box taken out (from the next boot)"
+    else
+        IFS=, read -r BUP BDOWN BINFO <<< "$BUTTONS"
+        [ "$BUP" != "$BDOWN" ] && [ "$BINFO" != "$BUP" ] && [ "$BINFO" != "$BDOWN" ] || die "--buttons: each button needs its own GPIO"
+        for p in $BUP $BDOWN $BINFO; do (( p <= 27 )) || die "--buttons: GPIO $p doesn't exist (0-27)"; done
+        checkpin "$BUP" "the CH+ button"; checkpin "$BDOWN" "the CH- button"
+        [ -z "$BINFO" ] || checkpin "$BINFO" "the INFO button"
+        case ",$BUTTONS," in *",$POWERPIN,"*) [ -z "$POWERPIN" ] || die "--power-button and --buttons both on one GPIO" ;; esac
+        # pressed = pin to ground: active low, the Pi's pull-up; 402/403/358 = KEY_CHANNELUP/DOWN/INFO
+        addline "dtoverlay=gpio-key,gpio=${BUP},active_low=1,gpio_pull=up,keycode=402,label=tv-chup"
+        addline "dtoverlay=gpio-key,gpio=${BDOWN},active_low=1,gpio_pull=up,keycode=403,label=tv-chdown"
+        [ -z "$BINFO" ] || addline "dtoverlay=gpio-key,gpio=${BINFO},active_low=1,gpio_pull=up,keycode=358,label=tv-info"
+        echo "setup: buttons on the box: CH+ GPIO $BUP, CH- GPIO $BDOWN${BINFO:+, INFO GPIO $BINFO} (from the next boot)"
+    fi
+fi
+if [ -n "$POWERPIN" ]; then
+    sed -i -E '/^dtoverlay=gpio-shutdown/d' "$CFG"
+    if [ "$POWERPIN" = none ]; then
+        echo "setup: power button taken out (from the next boot)"
+    else
+        checkpin "$POWERPIN" "the power button"
+        if [ "$POWERPIN" = 3 ]; then
+            addline "dtoverlay=gpio-shutdown"
+            echo "setup: power button on GPIO 3: press to shut down, press again to start (from the next boot)"
+        else
+            addline "dtoverlay=gpio-shutdown,gpio_pin=${POWERPIN}"
+            echo "setup: power button on GPIO $POWERPIN: press to shut down (only GPIO 3 can start the Pi up again)"
+        fi
+    fi
+fi
+# drop [all] headings left with nothing under them at the end of config.txt
+while [ -s "$CFG" ] && { [ "$(tail -n 1 "$CFG")" = "[all]" ] || [ -z "$(tail -n 1 "$CFG")" ]; }; do
+    sed -i '$ d' "$CFG"
+done
 
 # the display's bus (its tvchannel.conf lines are written further down)
 [ "$DISP" = "ht16k33" ] && { grep -qE '^dtparam=i2c_arm=on' "$CFG" || addline "dtparam=i2c_arm=on"; }
