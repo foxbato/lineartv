@@ -956,7 +956,32 @@ def _envint(name, default):
 
 BUILD_WORKERS = _envint("LINEARTV_BUILD_WORKERS", 3)
 GPU_JOBS = _envint("LINEARTV_GPU_JOBS", 1)
-_GPUSEM = threading.Semaphore(GPU_JOBS)
+
+
+class _Slots:
+    """GPU decoding slots: how many clips decode on the GPU at once."""
+    def __init__(self, n):
+        self.n, self.held, self.cond = n, 0, threading.Condition()
+
+    def acquire(self, blocking=True):
+        with self.cond:
+            while self.held >= self.n:
+                if not blocking:
+                    return False
+                self.cond.wait()
+            self.held += 1
+            return True
+
+    def release(self):
+        with self.cond:
+            self.held -= 1
+            self.cond.notify_all()
+
+    def busy(self):
+        return self.held >= self.n
+
+
+_GPUSEM = _Slots(GPU_JOBS)
 _TL = threading.local()       # per clip being cut: its composite filter
 
 
@@ -1463,12 +1488,7 @@ def mkclips(channel, day, timeslot, segtable, reuse=None, logos=None):
         jobs.append(job)
         queued[key] = job
 
-    if len(jobs) > 1 and BUILD_WORKERS > 1:
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=min(BUILD_WORKERS, len(jobs))) as pool:
-            results = list(pool.map(_cutjob, jobs))
-    else:
-        results = [_cutjob(j) for j in jobs]
+    results = _runjobs(jobs)
 
     for job, ok in zip(jobs, results):           # in order, in this thread
         seg, outputfile, cached = job["seg"], job["outputfile"], job["cached"]
@@ -1496,6 +1516,59 @@ def mkclips(channel, day, timeslot, segtable, reuse=None, logos=None):
             _linkclip(outputfile, dup)
             have(clipnum, dup, job["key"], recipe, linked=True)
     return [f for f in done if f]
+
+
+def _waitsforgpu(job):
+    """Will this clip wait for a GPU slot when the GPU is busy (a source
+    bigger than HD, decoded on the GPU)? See mkpart."""
+    if job["black"]:
+        return False
+    src, seg = job["sourcepath"], job["seg"]
+    try:
+        a, b = (tstofloat(x) for x in seg[2].replace(" ", "").split("-"))
+    except ValueError:
+        return False
+    return (b - a >= GPU_MIN_SECS and pickdecoder(src) is not None and getscan(src) != "film"
+            and _bigframes(src))
+
+
+def _runjobs(jobs):
+    """Cut the queued clips BUILD_WORKERS at a time; results in job order.
+    A worker takes the first clip that can start now: one that would wait
+    for the GPU (4K) is passed over while the GPU is busy, so the others
+    aren't held up behind it."""
+    if len(jobs) <= 1 or BUILD_WORKERS <= 1:
+        return [_cutjob(j) for j in jobs]
+    waits = [_waitsforgpu(j) for j in jobs]
+    results = [False] * len(jobs)
+    pending = list(range(len(jobs)))
+    cond = threading.Condition()
+
+    def worker():
+        while True:
+            with cond:
+                while True:
+                    if not pending:
+                        return
+                    pick = next((i for i in pending if not (waits[i] and _GPUSEM.busy())), None)
+                    if pick is not None:
+                        pending.remove(pick)
+                        break
+                    cond.wait(1.0)            # only GPU-bound clips left, the GPU busy: check again soon
+            try:
+                results[pick] = _cutjob(jobs[pick])
+            except Exception as ex:
+                print(f"mkclips: ERROR: {ex}", flush=True)
+                results[pick] = False
+            finally:
+                with cond:
+                    cond.notify_all()
+    threads = [threading.Thread(target=worker, daemon=True) for _ in range(min(BUILD_WORKERS, len(jobs)))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return results
 
 
 def _cutjob(job):
