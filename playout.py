@@ -1395,29 +1395,31 @@ def mkclips(channel, day, timeslot, segtable, reuse=None, logos=None):
 
     timeslot should be zero-padded (e.g. '0600') so the segments sort in
     time order when mkstream joins them. Returns the files it made, in
-    segtable order.
+    segtable order; measure them with madelen.
 
     reuse (a dict, kept for one day's build) remembers each clip cut so far
     by (content id, segment). A clip needed again is hard-linked to the first
     cut instead of being decoded and encoded again: instant, and no extra space.
     A clip left by an earlier build of the day (resume), or in a clip cache
-    (the playlist's own, or the shared one), is linked the same way. What's
-    left is cut BUILD_WORKERS at a time.
+    (the playlist's own, or the shared one), is linked the same way.
+
+    What's left is cut BUILD_WORKERS at a time. During a day's build (see
+    _DayPipe) the clips go to the day's queue and this returns at once, with
+    each clip's length predicted (every clip is a whole number of frames,
+    known beforehand), so the build plans on while earlier clips are cut;
+    a clip whose length can't be known (its segment reaching the end of its
+    file) is waited for.
 
     logos: {index in segtable: logo dict (see logogeometry, plus 'at')} for
     the clips that get the channel logo.
     """
+    import contextlib
     logos = logos or {}
-    done = [None] * len(segtable)        # each entry's file, once it's there
-    jobs, queued = [], {}
-
-    def have(clipnum, outputfile, key, recipe, linked=False):
-        done[clipnum] = outputfile
-        keepkey(outputfile, recipe)
-        if reuse is not None:
-            if linked:
-                reuse["_count"] = reuse.get("_count", 0) + 1
-            reuse.setdefault(key, outputfile)
+    pipe = _PIPE if _PIPE.active else None
+    lock = pipe.cond if pipe else contextlib.nullcontext()
+    queued = pipe.queued if pipe else {}
+    done = [None] * len(segtable)        # each entry's file, once it's there (or queued)
+    jobs = []
 
     for clipnum, seg in enumerate(segtable):
         outputfile = (MEDIA_ROOT + "/ch" + chanstr(channel) + "/temp/" + day + "-"
@@ -1428,6 +1430,7 @@ def mkclips(channel, day, timeslot, segtable, reuse=None, logos=None):
             key = ("black", seg[2].replace(" ", ""))
             recipe = resumekey(key)
             clipinfo = sourcepath = None
+            present = True
             ck = _blackcachekey(key)
         else:
             audio = audiochoice(channel, seg[1])
@@ -1450,72 +1453,254 @@ def mkclips(channel, day, timeslot, segtable, reuse=None, logos=None):
                 _WIDE[seg[1]] = widemode(seg[1])
             ck = clipcachekey(seg, key, clipinfo, _WIDE[seg[1]]) if present else None
             recipe = resumekey(("clip", ck)) if present else None
-        if resumed(outputfile, recipe):          # left by an earlier build of this day
-            done[clipnum] = outputfile
-            if reuse is not None:
-                reuse.setdefault(key, outputfile)
-            continue
-        if reuse is not None and key in reuse and os.path.exists(reuse[key]):
-            _linkclip(reuse[key], outputfile)    # already cut in this build
-            have(clipnum, outputfile, key, recipe, linked=True)
-            continue
-        if key in queued:                        # the same clip, waiting to be cut in this batch
-            queued[key]["dups"].append((clipnum, outputfile, recipe))
-            continue
-        if not black and not present:
-            print(f"mkclips: ERROR: {seg[0]} #{seg[1]}: file missing ({sourcepath}); left out")
-            continue
-        cdir = _CLIPCACHE["dir"] or (sharedcachedir() if seg[0] in SHARED_TYPES and not logo else None)
-        cached = os.path.join(cdir, ck + ".ts") if cdir and ck else None
-        if cached and os.path.exists(cached):
-            _linkclip(cached, outputfile)
-            try:
-                os.utime(cached)                     # used: kept a while longer
-            except OSError:
-                pass
-            if _CLIPCACHE["dir"]:
-                _CLIPCACHE["hits"] += 1
-                _CLIPCACHE["used"].add(cached)
-            else:
-                _SHARED["hits"] += 1
-            have(clipnum, outputfile, key, recipe)
-            continue
-        job = {"clipnum": clipnum, "seg": seg, "outputfile": outputfile, "key": key, "recipe": recipe,
-               "cached": cached, "black": black, "dups": []}
-        if not black:
-            job.update(sourcepath=sourcepath, clipinfo=clipinfo, logo=logo, wide=_WIDE[seg[1]], audio=audio,
-                       gain=gain, compfilter=COMPOSITE.get(comp))
-        jobs.append(job)
-        queued[key] = job
-
-    results = _runjobs(jobs)
-
-    for job, ok in zip(jobs, results):           # in order, in this thread
-        seg, outputfile, cached = job["seg"], job["outputfile"], job["cached"]
-        if not ok:
-            what = (f"{seg[2]} of black" if job["black"] else
-                    f"{seg[0]} #{seg[1]} {seg[2]} ({os.path.basename(job['sourcepath'])})")
-            _dropfailed(outputfile, what)
-            for clipnum, dup, recipe in job["dups"]:
-                print(f"mkclips: ERROR: its repeat at {os.path.basename(dup)} is left out too")
-            continue
-        have(job["clipnum"], outputfile, job["key"], job["recipe"])
-        if cached:                                   # kept for later builds
-            try:
-                os.makedirs(os.path.dirname(cached), exist_ok=True)
-                os.link(outputfile, cached + ".part")
-                os.replace(cached + ".part", cached)
+        job = None
+        if present:
+            job = {"clipnum": clipnum, "seg": seg, "outputfile": outputfile, "key": key, "recipe": recipe,
+                   "black": black, "dups": []}
+            if not black:
+                job.update(sourcepath=sourcepath, clipinfo=clipinfo, logo=logo, wide=_WIDE[seg[1]], audio=audio,
+                           gain=gain, compfilter=COMPOSITE.get(comp))
+            if pipe:
+                job["predicted"] = _predictlen(job)
+        with lock:
+            if resumed(outputfile, recipe):          # left by an earlier build of this day
+                done[clipnum] = outputfile
+                if reuse is not None:
+                    reuse.setdefault(key, outputfile)
+                continue
+            if reuse is not None and key in reuse and os.path.exists(reuse[key]):
+                _linkclip(reuse[key], outputfile)    # already cut in this build
+                done[clipnum] = outputfile
+                keepkey(outputfile, recipe)
+                reuse["_count"] = reuse.get("_count", 0) + 1
+                continue
+            if key in queued:                        # the same clip, waiting to be cut
+                first = queued[key]
+                first["dups"].append((clipnum, outputfile, recipe))
+                if pipe:
+                    done[clipnum] = outputfile
+                    if first.get("predicted") is not None:
+                        pipe.predicted[outputfile] = first["predicted"]
+                else:
+                    first.setdefault("dupdone", done)
+                continue
+            if not present:
+                print(f"mkclips: ERROR: {seg[0]} #{seg[1]}: file missing ({sourcepath}); left out")
+                continue
+            cdir = _CLIPCACHE["dir"] or (sharedcachedir() if seg[0] in SHARED_TYPES and not logo else None)
+            cached = os.path.join(cdir, ck + ".ts") if cdir and ck else None
+            job["cached"] = cached
+            if cached and os.path.exists(cached):
+                _linkclip(cached, outputfile)
+                try:
+                    os.utime(cached)                     # used: kept a while longer
+                except OSError:
+                    pass
                 if _CLIPCACHE["dir"]:
-                    _CLIPCACHE["made"] += 1
+                    _CLIPCACHE["hits"] += 1
                     _CLIPCACHE["used"].add(cached)
                 else:
-                    _SHARED["made"] += 1
-            except OSError as ex:
-                print(f"mkclips: note: couldn't keep {os.path.basename(outputfile)} in the clip cache: {ex}")
-        for clipnum, dup, recipe in job["dups"]:
-            _linkclip(outputfile, dup)
-            have(clipnum, dup, job["key"], recipe, linked=True)
+                    _SHARED["hits"] += 1
+                done[clipnum] = outputfile
+                keepkey(outputfile, recipe)
+                if reuse is not None:
+                    reuse.setdefault(key, outputfile)
+                continue
+            jobs.append(job)
+            queued[key] = job
+            if pipe:
+                done[clipnum] = outputfile
+                if job["predicted"] is not None:
+                    pipe.predicted[outputfile] = job["predicted"]
+
+    if not pipe:
+        results = _runjobs(jobs)
+        for job, ok in zip(jobs, results):           # in order, in this thread
+            _finishjob(job, ok, reuse, done, queued)
+        return [f for f in done if f]
+
+    # the day's queue: clips whose length isn't known go first, and are waited for
+    unknown = [j for j in jobs if j["predicted"] is None]
+    for job in jobs:
+        job["waits"] = _waitsforgpu(job)
+        pipe.submit(job, lambda j, ok, real: _finishjob(j, ok, reuse, None, pipe.queued, pipe, real),
+                    front=job["predicted"] is None)
+    for job in unknown:
+        job["event"].wait()
+        if not os.path.exists(job["outputfile"]):
+            done[job["clipnum"]] = None              # failed
     return [f for f in done if f]
+
+
+def _predictlen(job):
+    """The length a queued clip will come out at (whole frames, as mkpart and
+    mkblack cut them), or None when it can't be known beforehand (the segment
+    reaches the end of its file, where it may come out short)."""
+    seg = job["seg"]
+    if job["black"]:
+        return max(1, round(getlen(seg[2].replace(" ", "")) / FRAME)) * FRAME
+    try:
+        a, b = seg[2].replace(" ", "").split("-")
+        offset = tstofloat(job["clipinfo"][2] or 0)
+        start = max(tstofloat(a) + offset, 0.0)
+        end = tstofloat(b) + offset
+        have = float(gettime(job["sourcepath"]))
+    except (TypeError, ValueError, OSError):
+        return None
+    if end > have - 0.25:
+        return None
+    return max(1, round((end - start) / FRAME)) * FRAME
+
+
+def madelen(files):
+    """The length of clips mkclips returned: measured, or as predicted for
+    ones still waiting in the day's queue."""
+    total = 0.0
+    for f in files:
+        if _PIPE.active and f in _PIPE.predicted:
+            total += _PIPE.predicted[f]
+        else:
+            total += cliplen(f)
+    return total
+
+
+def _finishjob(job, ok, reuse, done, queued, pipe=None, real=None):
+    """After a queued clip is cut: record it (resume key, reuse, cache), link
+    its repeats; or drop it. During a day's queue, runs under its lock and
+    notes clips that failed or came out another length than predicted."""
+    seg, outputfile, cached = job["seg"], job["outputfile"], job.get("cached")
+    if queued.get(job["key"]) is job:
+        del queued[job["key"]]
+    dupdone = job.get("dupdone", done)
+    if not ok:
+        what = (f"{seg[2]} of black" if job["black"] else
+                f"{seg[0]} #{seg[1]} {seg[2]} ({os.path.basename(job['sourcepath'])})")
+        _dropfailed(outputfile, what)
+        for clipnum, dup, recipe in job["dups"]:
+            print(f"mkclips: ERROR: its repeat at {os.path.basename(dup)} is left out too")
+        if pipe:
+            pipe.problems.append(f"{os.path.basename(outputfile)} couldn't be cut")
+        return
+    if pipe and job.get("predicted") is not None and real is not None and abs(real - job["predicted"]) > 1e-6:
+        pipe.problems.append(f"{os.path.basename(outputfile)} came out {real:.3f}s, not {job['predicted']:.3f}s")
+    if done is not None:
+        done[job["clipnum"]] = outputfile
+    keepkey(outputfile, job["recipe"])
+    if reuse is not None:
+        reuse.setdefault(job["key"], outputfile)
+    if cached:                                   # kept for later builds
+        try:
+            os.makedirs(os.path.dirname(cached), exist_ok=True)
+            os.link(outputfile, cached + ".part")
+            os.replace(cached + ".part", cached)
+            if _CLIPCACHE["dir"]:
+                _CLIPCACHE["made"] += 1
+                _CLIPCACHE["used"].add(cached)
+            else:
+                _SHARED["made"] += 1
+        except OSError as ex:
+            print(f"mkclips: note: couldn't keep {os.path.basename(outputfile)} in the clip cache: {ex}")
+    for clipnum, dup, recipe in job["dups"]:
+        _linkclip(outputfile, dup)
+        if dupdone is not None:
+            dupdone[clipnum] = dup
+        keepkey(dup, recipe)
+        if reuse is not None:
+            reuse["_count"] = reuse.get("_count", 0) + 1
+
+
+class _Replan(Exception):
+    pass
+
+
+class _DayPipe:
+    """A day's build queue: clips from every slot, cut BUILD_WORKERS at a
+    time while the build plans on. A worker takes the first clip that can
+    start now (a 4K clip waiting for the GPU is passed over meanwhile)."""
+
+    def __init__(self):
+        self.active = False
+
+    def begin(self):
+        self.cond = threading.Condition()
+        self.pending, self.running, self.stopping = [], 0, False
+        self.queued, self.predicted, self.problems = {}, {}, []
+        self.threads = [threading.Thread(target=self._work, daemon=True) for _ in range(BUILD_WORKERS)]
+        self.active = True
+        for t in self.threads:
+            t.start()
+
+    def submit(self, job, finish, front=False):
+        job["event"], job["finish"] = threading.Event(), finish
+        with self.cond:
+            if front:
+                self.pending.insert(0, job)
+            else:
+                self.pending.append(job)
+            self.cond.notify_all()
+
+    def _work(self):
+        while True:
+            with self.cond:
+                while True:
+                    if self.stopping and not self.pending:
+                        return
+                    job = next((j for j in self.pending if not (j.get("waits") and _GPUSEM.busy())), None)
+                    if job is not None:
+                        self.pending.remove(job)
+                        self.running += 1
+                        break
+                    self.cond.wait(1.0)
+            real = None
+            try:
+                ok = _cutjob(job)
+                if ok:
+                    real = cliplen(job["outputfile"])     # checked against the prediction
+            except Exception as ex:
+                print(f"mkclips: ERROR: {ex}", flush=True)
+                ok = False
+            with self.cond:
+                try:
+                    job["finish"](job, ok, real)
+                except Exception as ex:
+                    print(f"mkclips: ERROR: after cutting {os.path.basename(job['outputfile'])}: {ex}", flush=True)
+                    self.problems.append(str(ex))
+                self.running -= 1
+                job["event"].set()
+                self.cond.notify_all()
+
+    def finish(self):
+        """Wait for every clip; then raise _Replan if any failed or came out
+        another length than the plan used (or a repeat of one is missing)."""
+        if not self.active:
+            return
+        with self.cond:
+            while self.pending or self.running:
+                self.cond.wait(1.0)
+        self.end()
+        problems = list(self.problems)
+        for f in self.predicted:
+            if not os.path.exists(f) and not any(os.path.basename(f) in p for p in problems):
+                problems.append(f"{os.path.basename(f)} is missing")
+        if problems:
+            raise _Replan(problems)
+
+    def end(self):
+        """Stop the workers (clips not started are dropped)."""
+        if not self.active:
+            return
+        with self.cond:
+            for job in self.pending:
+                job["event"].set()
+            self.pending = []
+            self.stopping = True
+            self.cond.notify_all()
+        for t in self.threads:
+            t.join()
+        self.active = False
+
+
+_PIPE = _DayPipe()
 
 
 def _waitsforgpu(job):
@@ -1971,6 +2156,26 @@ def buildday(channel, date):
 
 
 def _buildday(channel, date):
+    """Build a day (see _buildday1) with the day's clips cut BUILD_WORKERS at
+    a time from one queue while the day is planned. If any clip fails or
+    comes out another length than planned, the day is planned again the
+    one-slot-at-a-time way, around what's really there: the clips already
+    cut are reused (resume), so only what changed is cut."""
+    if BUILD_WORKERS > 1:
+        _PIPE.begin()
+        try:
+            return _buildday1(channel, date)
+        except _Replan as ex:
+            probs = ex.args[0]
+            print(f"buildday: {len(probs)} clip{'s' if len(probs) > 1 else ''} didn't come out as planned ("
+                  + "; ".join(probs[:5]) + ("; ..." if len(probs) > 5 else "")
+                  + "); planning the day again around them", flush=True)
+        finally:
+            _PIPE.end()
+    return _buildday1(channel, date)
+
+
+def _buildday1(channel, date):
     """Build the day file for `date` (a datetime.date) from the schedule.
 
     Week = ISO week of the date (the schedule repeats yearly), day = its weekday.
@@ -2052,7 +2257,7 @@ def _buildday(channel, date):
         gap = target - pos
         if gap > FRAME / 2:
             made = mkclips(channel, day, f"{tag}a", planfill(gap, blockadcats(blocks, day, seasonname, pos)), reuse)
-            pos += sum(cliplen(f) for f in made)
+            pos += madelen(made)
             # A bumper (or the test card) cut to the rest. Cuts land on whole
             # frames, so measure and top up (a few frames at most) until within
             # half a frame.
@@ -2063,7 +2268,7 @@ def _buildday(channel, date):
                 made = mkclips(channel, day, f"{tag}b{attempt}", planrest(rest), reuse)
                 if not made:
                     break
-                pos += sum(cliplen(f) for f in made)
+                pos += madelen(made)
             if target - pos > 1:
                 print(f"buildday: WARNING: {target - pos:.1f}s unfilled before {what} (no bumpers or test card in the library?)")
         return pos
@@ -2141,13 +2346,14 @@ def _buildday(channel, date):
             spot = picklogo(segtable, logo["secs"], random.Random(f"{channel}/{date}/{start}"))
             logos = {k: dict(logo, at=at) for k, at in spot.items()}
         made = mkclips(channel, day, f"{i:03d}c", segtable, reuse, logos)
-        pos += sum(cliplen(f) for f in made)
+        pos += madelen(made)
         ads = (f"; {tally['ads']} ads from {describetags(tags)}"
                + (f" ({tally['repeats']} repeats)" if tally.get("repeats") else "")) if tally else ""
         print(f"buildday: {start // 3600:02d}:{(start % 3600) // 60:02d} {title}{themed}"
               + (f" (logo in part {list(logos)[0] + 1} at {list(logos.values())[0]['at']:.0f}s)" if logos else "")
               + ads)
 
+    _PIPE.finish()                                     # every clip cut, as planned (else: _Replan)
     gone = pruneclipcache(sharedcachedir(), days=SHARED_CACHE_DAYS) if os.path.isdir(sharedcachedir()) else 0
     print(f"buildday: cut {pos:.3f}s (target {DAYSECONDS}s); reused {reuse.get('_count', 0)} "
           f"repeated clips instead of cutting them again; {_SHARED['hits']} from the shared clip cache, "
@@ -2244,7 +2450,7 @@ def buildplaylistloop(channel, chan, day, logo):
                             random.Random(f"{channel}/{c['key']}/{segtable[0][2]}"))
             logos = {n: dict(logo, at=at) for n, at in spot.items()}
         made = mkclips(channel, day, f"p{i:05d}", segtable, reuse, logos)
-        got = sum(cliplen(f) for f in made)
+        got = madelen(made)
         title = c["showtitle"] + (f" - {c['episodetitle']}" if c["episodetitle"] else "")
         if got <= 0:
             print(f"buildday: WARNING: {title} couldn't be cut; left out of the loop")
@@ -2252,6 +2458,7 @@ def buildplaylistloop(channel, chan, day, logo):
         index.append({"key": c["key"], "start": round(pos, 6), "length": round(got, 6)})
         print(f"buildday: {fmtsecs(pos)} {title}", flush=True)
         pos += got
+    _PIPE.finish()                                     # every clip cut, as planned (else: _Replan)
     if not index:
         print("buildday: ERROR: none of the playlist's clips could be cut")
         _CLIPCACHE["dir"] = None
