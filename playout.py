@@ -1059,6 +1059,11 @@ def mkpart(inputfile, outputfile, starttime, endtime, offset, nr, cropw, croph, 
     samples = round(frames * FRAME * 48000)
 
     filters = buildfilters(inputfile, cropw, croph, cropx, cropy, wide)
+    # A source that runs out a little before the segment's end: its last frame
+    # is held (up to PAD_SECS), as the audio is padded with silence, so the
+    # clip still comes out exactly `frames` long and its length is known
+    # before it's cut (see _predictlen).
+    filters = filters + [f"tpad=stop_mode=clone:stop_duration={PAD_SECS}"]
     track, channels = audiopick(inputfile, audio)
     vtrack = videopick(inputfile)
     # Mono: copy it to both sides at full level. (-ac 2 would make the same
@@ -1329,7 +1334,10 @@ _WIDE = {}            # content id -> how its pictures wider than 4:3 are fitted
 # shapes its encode, so a change to any of it makes a new one; ones unused
 # for CLIPCACHE_DAYS are deleted at the end of each build.
 CLIPCACHE_DAYS = 7
-CLIPCACHE_VERSION = 1
+# Bumped whenever a change alters how clips come out: clips kept from before
+# (clip caches, a resumed build's leftovers) are then cut again.
+#   2: a source ending early has its last frame held (tpad), so every clip is exactly its length
+CLIPCACHE_VERSION = 2
 _CLIPCACHE = {"dir": None, "hits": 0, "made": 0, "used": set()}
 _LOOPINFO = {}        # channel -> (loop.json's identity, its length): the streamer's
 
@@ -1532,10 +1540,14 @@ def mkclips(channel, day, timeslot, segtable, reuse=None, logos=None):
     return [f for f in done if f]
 
 
+PAD_SECS = 2          # how far a clip's last frame may be held when its source ends early
+
+
 def _predictlen(job):
     """The length a queued clip will come out at (whole frames, as mkpart and
-    mkblack cut them), or None when it can't be known beforehand (the segment
-    reaches the end of its file, where it may come out short)."""
+    mkblack cut them; a source ending a little early is padded, see mkpart),
+    or None when it can't be known beforehand (the segment runs well past
+    the end of its file)."""
     seg = job["seg"]
     if job["black"]:
         return max(1, round(getlen(seg[2].replace(" ", "")) / FRAME)) * FRAME
@@ -1547,7 +1559,7 @@ def _predictlen(job):
         have = float(gettime(job["sourcepath"]))
     except (TypeError, ValueError, OSError):
         return None
-    if end > have - 0.25:
+    if end > have + PAD_SECS / 2:
         return None
     return max(1, round((end - start) / FRAME)) * FRAME
 
@@ -1794,23 +1806,17 @@ def _dropfailed(outputfile, what):
 
 # Resuming a build: every clip cut gets DAY-...ts.key beside it, the recipe it
 # was cut from. A later build of the same day reuses a clip whose name and
-# recipe both match. The recipe includes this program's own code, so a clip
-# cut by an older version is always cut again.
+# recipe both match. The recipe includes CLIPCACHE_VERSION, so clips cut
+# before a change to how clips come out are cut again; any other update
+# to this program keeps them.
 _RESUME = {"made": set(), "kept": 0, "keyed": 0}
-_CODEID = []
 
 
 def resumekey(what):
     import hashlib
     if what is None or (isinstance(what, tuple) and what[-1] is None):
         return None
-    if not _CODEID:
-        try:
-            with open(os.path.abspath(__file__), "rb") as f:
-                _CODEID.append(hashlib.sha1(f.read()).hexdigest())
-        except OSError:
-            _CODEID.append("?")
-    return hashlib.sha1(repr((_CODEID[0], what)).encode()).hexdigest()
+    return hashlib.sha1(repr((CLIPCACHE_VERSION, VIDEO_ENCODER, what)).encode()).hexdigest()
 
 
 def resumed(outputfile, recipe):
