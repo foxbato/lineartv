@@ -622,7 +622,7 @@ def buildfilters(inputfile, cropw, croph, cropx, cropy=0, wide=WIDE_DEFAULT):
     # SD colour: BT.709 (HD) and full-range sources converted to BT.601 studio range
     sd = ['scale=in_color_matrix=auto:out_color_matrix=bt601:in_range=auto:out_range=tv',
           'format=yuv420p', SD_COLOR]
-    comp = [_COMPOSITE["filter"]] if _COMPOSITE["filter"] else []
+    comp = [_compfilter()] if _compfilter() else []
     # setpts: video starts at exactly 0, like the audio, so clips join frame-exact
     return deint + fit + tm + sd + comp + ['fps=60000/1001', 'setpts=PTS-STARTPTS']
 
@@ -632,7 +632,7 @@ def logofilter(filters, logo, vtrack=0):
     720x480 frames from logo['at'] for logo['secs'] seconds, fading in and out."""
     at, secs = logo["at"], logo["secs"]
     fade = min(0.5, secs / 4)
-    comp = _COMPOSITE["filter"]
+    comp = _compfilter()
     if comp:                              # softened after the logo goes on, so the logo is too
         filters = [f for f in filters if f != comp]
     return (f"[0:v:{vtrack}]{','.join(filters)}[base];"
@@ -936,9 +936,72 @@ SD_COLOR = "setparams=colorspace=smpte170m:color_primaries=smpte170m:color_trc=s
 SD_COLOR_TAGS = ['-colorspace', 'smpte170m', '-color_primaries', 'smpte170m', '-color_trc', 'smpte170m',
                  '-color_range', 'tv']
 
-# Time limit for cutting one clip: MKPART_RATIO x its length, at least MKPART_MIN_SECS.
-MKPART_MIN_SECS = 180
-MKPART_RATIO = 3
+# A clip's ffmpeg is stopped only when it stops making progress (no new
+# frame for MKPART_STALL seconds: stuck, e.g. in the GPU decoder), not for
+# being slow: a 4K source can take several times its length and still be
+# working. MKPART_RATIO x its length (at least MKPART_MIN_SECS) is a last
+# safety limit.
+MKPART_STALL = 180
+MKPART_MIN_SECS = 600
+MKPART_RATIO = 20
+
+# Clips cut side by side in a build, and of those how many decode on the GPU
+# at once (its memory is shared with the desktop).
+def _envint(name, default):
+    try:
+        return max(1, int(os.environ.get(name) or default))
+    except ValueError:
+        return default
+
+
+BUILD_WORKERS = _envint("LINEARTV_BUILD_WORKERS", 3)
+GPU_JOBS = _envint("LINEARTV_GPU_JOBS", 1)
+_GPUSEM = threading.Semaphore(GPU_JOBS)
+_TL = threading.local()       # per clip being cut: its composite filter
+
+
+def _compfilter():
+    return _TL.__dict__["comp"] if "comp" in _TL.__dict__ else _COMPOSITE["filter"]
+
+
+def _runffmpeg(cmd, stall=MKPART_STALL, cap=None):
+    """Run ffmpeg, watching its progress. Returns (returncode, stderr, why
+    stopped: None, 'stalled' or 'cap')."""
+    cmd = cmd[:1] + ['-progress', 'pipe:1', '-nostats'] + cmd[1:]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                            text=True, errors="replace")
+    state = {"at": time.monotonic(), "mark": None}
+    err = []
+
+    def readout():
+        for line in proc.stdout:
+            if line.startswith(("frame=", "out_time_us=")):
+                if line != state["mark"] and not line.startswith("frame=0\n"):
+                    state["mark"], state["at"] = line, time.monotonic()
+
+    def readerr():
+        for line in proc.stderr:
+            err.append(line)
+            if len(err) > 400:
+                del err[:200]
+    threads = [threading.Thread(target=readout, daemon=True), threading.Thread(target=readerr, daemon=True)]
+    for t in threads:
+        t.start()
+    started, why = time.monotonic(), None
+    while proc.poll() is None:
+        time.sleep(0.5)
+        now = time.monotonic()
+        if now - state["at"] > stall:
+            why = "stalled"
+        elif cap and now - started > cap:
+            why = "cap"
+        if why:
+            proc.kill()
+            proc.wait()
+            break
+    for t in threads:
+        t.join(timeout=5)
+    return proc.returncode, "".join(err), why
 
 
 def mkpart(inputfile, outputfile, starttime, endtime, offset, nr, cropw, croph, cropx, cropy=0, logo=None,
@@ -974,8 +1037,13 @@ def mkpart(inputfile, outputfile, starttime, endtime, offset, nr, cropw, croph, 
     i = 0
     while i < len(attempts):
         dec, enc = attempts[i]
-        ok = _mkpart(inputfile, outputfile, start, end, frames, samples, filters, track, vtrack, upmix, logo,
-                     dec, enc)
+        if dec:
+            with _GPUSEM:                     # GPU decoding one (GPU_JOBS) at a time
+                ok = _mkpart(inputfile, outputfile, start, end, frames, samples, filters, track, vtrack, upmix,
+                             logo, dec, enc)
+        else:
+            ok = _mkpart(inputfile, outputfile, start, end, frames, samples, filters, track, vtrack, upmix, logo,
+                         dec, enc)
         if ok is True:
             took = time.time() - began
             if took > max(15.0, 2.0 * (end - start)):        # unusually slow: say so, to find out why
@@ -1149,18 +1217,21 @@ def _mkpart(inputfile, outputfile, start, end, frames, samples, filters, track, 
     ]
     os.makedirs(os.path.dirname(outputfile), exist_ok=True)
     print(" ".join(cmd), flush=True)
-    # A clip cuts much faster than real time; if one takes far longer, ffmpeg
-    # is stuck (e.g. in the GPU decoder) and the whole day's build would stall.
+    # Stuck (no new frame for MKPART_STALL s, e.g. in the GPU decoder) is
+    # stopped so the day's build carries on; merely slow is left to finish.
     limit = max(MKPART_MIN_SECS, MKPART_RATIO * (end - start))
-    try:
-        result = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=limit)
-    except subprocess.TimeoutExpired:
+    code, stderr, why = _runffmpeg(cmd, MKPART_STALL, limit)
+    if why == "stalled":
+        print(f"mkpart: ffmpeg made no progress for {MKPART_STALL}s on a {end - start:.1f}s clip of {inputfile}; "
+              f"stopped it")
+        return False
+    if why == "cap":
         print(f"mkpart: ffmpeg took over {limit:.0f}s for a {end - start:.1f}s clip of {inputfile}; stopped it")
         return False
-    if result.returncode != 0:
+    if code != 0:
         print("mkpart FAILED for", inputfile)
-        print("\n".join(result.stderr.splitlines()[-20:]))
-        return "encoder" if _encoderfailed(encoder, result.stderr) else False
+        print("\n".join(stderr.splitlines()[-20:]))
+        return "encoder" if _encoderfailed(encoder, stderr) else False
     return True
 
 
@@ -1239,105 +1310,175 @@ def pruneclipcache(cachedir, days=CLIPCACHE_DAYS, keep=None):
     return gone
 
 
+# Commercials, bumpers, the test card, OPs/EDs and black air over and over,
+# on every day and channel: once cut, a clip of one is kept in the shared
+# clip cache (MEDIA_ROOT/cache) under a hash of everything that shapes it
+# (source, segment, audio, gain, composite filter, encoder...), and later
+# builds hard-link it instead of encoding it again. Clips with the channel
+# logo aren't kept (it's placed per airing). Unused for SHARED_CACHE_DAYS,
+# a clip is deleted.
+SHARED_TYPES = ("commercial", "bumper", "testcard", "op", "ed", "black")
+SHARED_CACHE_DAYS = 14
+_SHARED = {"hits": 0, "made": 0}
+
+
+def sharedcachedir():
+    return MEDIA_ROOT + "/cache"
+
+
+def _blackcachekey(key):
+    import hashlib
+    return hashlib.sha1(repr((CLIPCACHE_VERSION, VIDEO_ENCODER, key, SD_COLOR, tuple(SD_COLOR_TAGS))).encode()).hexdigest()
+
+
+def _linkclip(src, dst):
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copyfile(src, dst)        # another filesystem, or no hard links
+
+
 def mkclips(channel, day, timeslot, segtable, reuse=None, logos=None):
     """Cut every entry of segtable into chNNN/temp/DAY-TIMESLOT-segment-NNNN.ts.
 
     timeslot should be zero-padded (e.g. '0600') so the segments sort in
-    time order when mkstream joins them. Returns the files it made.
+    time order when mkstream joins them. Returns the files it made, in
+    segtable order.
 
     reuse (a dict, kept for one day's build) remembers each clip cut so far
     by (content id, segment). A clip needed again is hard-linked to the first
     cut instead of being decoded and encoded again: instant, and no extra space.
+    A clip left by an earlier build of the day (resume), or in a clip cache
+    (the playlist's own, or the shared one), is linked the same way. What's
+    left is cut BUILD_WORKERS at a time.
 
     logos: {index in segtable: logo dict (see logogeometry, plus 'at')} for
     the clips that get the channel logo.
     """
     logos = logos or {}
-    made = []
+    done = [None] * len(segtable)        # each entry's file, once it's there
+    jobs, queued = [], {}
+
+    def have(clipnum, outputfile, key, recipe, linked=False):
+        done[clipnum] = outputfile
+        keepkey(outputfile, recipe)
+        if reuse is not None:
+            if linked:
+                reuse["_count"] = reuse.get("_count", 0) + 1
+            reuse.setdefault(key, outputfile)
+
     for clipnum, seg in enumerate(segtable):
         outputfile = (MEDIA_ROOT + "/ch" + chanstr(channel) + "/temp/" + day + "-"
                       + str(timeslot) + "-segment-" + str(clipnum).zfill(4) + ".ts")
-        if seg[0] == "black":
+        black = seg[0] == "black"
+        logo = None if black else logos.get(clipnum)
+        if black:
             key = ("black", seg[2].replace(" ", ""))
             recipe = resumekey(key)
-            if resumed(outputfile, recipe):
-                made.append(outputfile)
-                if reuse is not None:
-                    reuse[key] = outputfile
-                continue
-            if reuse is not None and key in reuse and os.path.exists(reuse[key]):
+            clipinfo = sourcepath = None
+            ck = _blackcachekey(key)
+        else:
+            audio = audiochoice(channel, seg[1])
+            gain = None
+            src = getclipinfo(seg[1])
+            if src and src[1] and os.path.isfile(src[1]):
+                track, nch = audiopick(src[1], audio)
                 try:
-                    os.link(reuse[key], outputfile)
-                except OSError:
-                    shutil.copyfile(reuse[key], outputfile)
-                made.append(outputfile)
-                keepkey(outputfile, recipe)
-            elif mkblack(outputfile, getlen(seg[2].replace(" ", ""))):
-                made.append(outputfile)
-                keepkey(outputfile, recipe)
-                if reuse is not None:
-                    reuse[key] = outputfile
-            else:
-                _dropfailed(outputfile, f"{seg[2]} of black")
-            continue
-        logo = logos.get(clipnum)
-        audio = audiochoice(channel, seg[1])
-        gain = None
-        src = getclipinfo(seg[1])
-        if src and src[1] and os.path.isfile(src[1]):
-            track, nch = audiopick(src[1], audio)
-            try:
-                gain = gainfor(channel, seg[1], src[1], track, nch)
-            except Exception as ex:          # never lose a clip over loudness
-                print(f"loudness: WARNING: {seg[0]} #{seg[1]}: {ex}; no gain")
-        comp = compositefor(seg[1])
-        _COMPOSITE["filter"] = COMPOSITE.get(comp)
-        key = (seg[1], seg[2].replace(" ", ""),
-               (logo["path"], logo["at"], logo["w"], logo["x"], logo["y"], logo["secs"]) if logo else None, audio, gain,
-               comp)
-        clipinfo = getclipinfo(seg[1])
-        sourcepath = clipinfo[1] if clipinfo else None
-        if sourcepath and os.path.isfile(sourcepath) and seg[1] not in _WIDE:
-            _WIDE[seg[1]] = widemode(seg[1])
-        recipe = (resumekey(("clip", clipcachekey(seg, key, clipinfo, _WIDE[seg[1]])))
-                  if sourcepath and os.path.isfile(sourcepath) else None)
-        if resumed(outputfile, recipe):
-            made.append(outputfile)
+                    gain = gainfor(channel, seg[1], src[1], track, nch)
+                except Exception as ex:          # never lose a clip over loudness
+                    print(f"loudness: WARNING: {seg[0]} #{seg[1]}: {ex}; no gain")
+            comp = compositefor(seg[1])
+            key = (seg[1], seg[2].replace(" ", ""),
+                   (logo["path"], logo["at"], logo["w"], logo["x"], logo["y"], logo["secs"]) if logo else None,
+                   audio, gain, comp)
+            clipinfo = getclipinfo(seg[1])
+            sourcepath = clipinfo[1] if clipinfo else None
+            present = bool(sourcepath) and os.path.isfile(sourcepath)
+            if present and seg[1] not in _WIDE:
+                _WIDE[seg[1]] = widemode(seg[1])
+            ck = clipcachekey(seg, key, clipinfo, _WIDE[seg[1]]) if present else None
+            recipe = resumekey(("clip", ck)) if present else None
+        if resumed(outputfile, recipe):          # left by an earlier build of this day
+            done[clipnum] = outputfile
             if reuse is not None:
-                reuse[key] = outputfile
+                reuse.setdefault(key, outputfile)
             continue
         if reuse is not None and key in reuse and os.path.exists(reuse[key]):
-            try:
-                os.link(reuse[key], outputfile)
-            except OSError:
-                shutil.copyfile(reuse[key], outputfile)     # filesystem without hard links
-            reuse["_count"] = reuse.get("_count", 0) + 1
-            made.append(outputfile)
-            keepkey(outputfile, recipe)
+            _linkclip(reuse[key], outputfile)    # already cut in this build
+            have(clipnum, outputfile, key, recipe, linked=True)
             continue
-        if not sourcepath or not os.path.isfile(sourcepath):
+        if key in queued:                        # the same clip, waiting to be cut in this batch
+            queued[key]["dups"].append((clipnum, outputfile, recipe))
+            continue
+        if not black and not present:
             print(f"mkclips: ERROR: {seg[0]} #{seg[1]}: file missing ({sourcepath}); left out")
             continue
-        cached = None
-        if _CLIPCACHE["dir"]:
-            ck = clipcachekey(seg, key, clipinfo, _WIDE[seg[1]])
-            cached = os.path.join(_CLIPCACHE["dir"], ck + ".ts") if ck else None
-            if cached and os.path.exists(cached):
-                try:
-                    os.link(cached, outputfile)
-                except OSError:
-                    shutil.copyfile(cached, outputfile)
-                try:
-                    os.utime(cached)                     # used: kept another CLIPCACHE_DAYS
-                except OSError:
-                    pass
+        cdir = _CLIPCACHE["dir"] or (sharedcachedir() if seg[0] in SHARED_TYPES and not logo else None)
+        cached = os.path.join(cdir, ck + ".ts") if cdir and ck else None
+        if cached and os.path.exists(cached):
+            _linkclip(cached, outputfile)
+            try:
+                os.utime(cached)                     # used: kept a while longer
+            except OSError:
+                pass
+            if _CLIPCACHE["dir"]:
                 _CLIPCACHE["hits"] += 1
                 _CLIPCACHE["used"].add(cached)
-                made.append(outputfile)
-                keepkey(outputfile, recipe)
-                if reuse is not None:
-                    reuse[key] = outputfile
-                continue
+            else:
+                _SHARED["hits"] += 1
+            have(clipnum, outputfile, key, recipe)
+            continue
+        job = {"clipnum": clipnum, "seg": seg, "outputfile": outputfile, "key": key, "recipe": recipe,
+               "cached": cached, "black": black, "dups": []}
+        if not black:
+            job.update(sourcepath=sourcepath, clipinfo=clipinfo, logo=logo, wide=_WIDE[seg[1]], audio=audio,
+                       gain=gain, compfilter=COMPOSITE.get(comp))
+        jobs.append(job)
+        queued[key] = job
+
+    if len(jobs) > 1 and BUILD_WORKERS > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(BUILD_WORKERS, len(jobs))) as pool:
+            results = list(pool.map(_cutjob, jobs))
+    else:
+        results = [_cutjob(j) for j in jobs]
+
+    for job, ok in zip(jobs, results):           # in order, in this thread
+        seg, outputfile, cached = job["seg"], job["outputfile"], job["cached"]
+        if not ok:
+            what = (f"{seg[2]} of black" if job["black"] else
+                    f"{seg[0]} #{seg[1]} {seg[2]} ({os.path.basename(job['sourcepath'])})")
+            _dropfailed(outputfile, what)
+            for clipnum, dup, recipe in job["dups"]:
+                print(f"mkclips: ERROR: its repeat at {os.path.basename(dup)} is left out too")
+            continue
+        have(job["clipnum"], outputfile, job["key"], job["recipe"])
+        if cached:                                   # kept for later builds
+            try:
+                os.makedirs(os.path.dirname(cached), exist_ok=True)
+                os.link(outputfile, cached + ".part")
+                os.replace(cached + ".part", cached)
+                if _CLIPCACHE["dir"]:
+                    _CLIPCACHE["made"] += 1
+                    _CLIPCACHE["used"].add(cached)
+                else:
+                    _SHARED["made"] += 1
+            except OSError as ex:
+                print(f"mkclips: note: couldn't keep {os.path.basename(outputfile)} in the clip cache: {ex}")
+        for clipnum, dup, recipe in job["dups"]:
+            _linkclip(outputfile, dup)
+            have(clipnum, dup, job["key"], recipe, linked=True)
+    return [f for f in done if f]
+
+
+def _cutjob(job):
+    """Cut one queued clip (in a worker thread). True when it's made."""
+    seg, outputfile = job["seg"], job["outputfile"]
+    if job["black"]:
+        return mkblack(outputfile, getlen(seg[2].replace(" ", "")))
+    _TL.comp = job["compfilter"]                 # this clip's composite filter, for buildfilters
+    try:
+        sourcepath, clipinfo = job["sourcepath"], job["clipinfo"]
         starttime, endtime = seg[2].replace(" ", "").split("-")
         try:
             have = float(gettime(sourcepath))
@@ -1346,29 +1487,11 @@ def mkclips(channel, day, timeslot, segtable, reuse=None, logos=None):
                       f"({have:.1f}s), so the clip comes out short")
         except (TypeError, ValueError, OSError):
             pass
-        oset = clipinfo[2] or 0
-        nr = clipinfo[3] or 0
-        cropw = clipinfo[4] or 0
-        croph = clipinfo[5] or 0
-        cropx = clipinfo[6] or 0
-        cropy = clipinfo[7] or 0
-        if mkpart(sourcepath, outputfile, starttime, endtime, oset, nr, cropw, croph, cropx, cropy, logo,
-                  _WIDE[seg[1]], audio, gain):
-            made.append(outputfile)
-            keepkey(outputfile, recipe)
-            if reuse is not None:
-                reuse[key] = outputfile
-            if cached:                                   # kept for the next build
-                try:
-                    os.link(outputfile, cached + ".part")
-                    os.replace(cached + ".part", cached)
-                    _CLIPCACHE["made"] += 1
-                    _CLIPCACHE["used"].add(cached)
-                except OSError as ex:
-                    print(f"mkclips: note: couldn't keep {os.path.basename(outputfile)} in the clip cache: {ex}")
-        else:
-            _dropfailed(outputfile, f"{seg[0]} #{seg[1]} {seg[2]} ({os.path.basename(sourcepath)})")
-    return made
+        return bool(mkpart(sourcepath, outputfile, starttime, endtime, clipinfo[2] or 0, clipinfo[3] or 0,
+                           clipinfo[4] or 0, clipinfo[5] or 0, clipinfo[6] or 0, clipinfo[7] or 0, job["logo"],
+                           job["wide"], job["audio"], job["gain"]))
+    finally:
+        del _TL.comp
 
 
 def _dropfailed(outputfile, what):
@@ -1794,6 +1917,7 @@ def _buildday(channel, date):
     # is deleted before the join.
     random.seed(f"lineartv/{channel}/{date.isoformat()}")
     _RESUME.update(made=set(), kept=0, keyed=0)
+    _SHARED.update(hits=0, made=0)
     left = glob.glob(os.path.join(tempdir, day + "-*-segment-*.ts"))
     if left:
         print(f"buildday: {len(left)} clips left from an earlier build of {day}; matching ones are reused")
@@ -1924,8 +2048,11 @@ def _buildday(channel, date):
               + (f" (logo in part {list(logos)[0] + 1} at {list(logos.values())[0]['at']:.0f}s)" if logos else "")
               + ads)
 
+    gone = pruneclipcache(sharedcachedir(), days=SHARED_CACHE_DAYS) if os.path.isdir(sharedcachedir()) else 0
     print(f"buildday: cut {pos:.3f}s (target {DAYSECONDS}s); reused {reuse.get('_count', 0)} "
-          f"repeated clips instead of cutting them again"
+          f"repeated clips instead of cutting them again; {_SHARED['hits']} from the shared clip cache, "
+          f"{_SHARED['made']} cut and kept there"
+          + (f" ({gone} unused for {SHARED_CACHE_DAYS} days deleted)" if gone else "")
           + (f"; {_RESUME['kept']} clips kept from the earlier build" if _RESUME["kept"] else "") + "; joining")
     dropstale(tempdir, day)
     ok = mkstream(channel, day, cleanup=True)
