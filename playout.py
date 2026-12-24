@@ -1717,6 +1717,7 @@ def _changes(cmd):
 def checkfile(path, samples=3, secs=20.0, audio=None):
     """Try a file the way a build would cut it. Prints a report; returns
     'ok', 'warn' or 'fail'."""
+    path = str(path)
     print(f"== {path}")
     probs, warns = [], []
     if not os.path.isfile(path):

@@ -1309,6 +1309,7 @@ show&#39;s; breaks are found with Find breaks.</p></div>
 <label>Folder on the server<input name="folder" class="l" value="{e(pick)}" required></label>
 <a class="btn" href="/browse?dirs=1&back={q(f'/show/{sid}')}&dir={q(pick or '')}">Browse…</a>
 <label class="cb"><input type="checkbox" name="dryrun" checked> dry run (just list what it finds)</label>
+<label class="cb" title="With a dry run: cut a few samples of each file the way a build would, to make sure playout can air it. Takes about a minute per file."><input type="checkbox" name="check"> and check playout can air them (slow)</label>
 <button class="go">Go</button></form>
 <p class="dim small">File names are read with guessit (season, episode, title). Breaks are found later with autogen;
 crop with autocrop.</p></div>
@@ -1388,10 +1389,11 @@ def post_show(r, sid, action):
         back(url, True, f"Added {tag} {title} (#{cid}). Its breaks are found with Find breaks." + warn)
     if action == "episodes":
         slot = db("SELECT timeslotlen FROM shows WHERE id = %s", (sid,))[0][0]
-        argv = ["addcontent.py", "episodes", str(sid), str(slot), r.f("folder")] + (["--dry-run"] if r.has("dryrun") else [])
+        argv = ["addcontent.py", "episodes", str(sid), str(slot), r.f("folder")]
         follow = None
         if r.has("dryrun"):
-            follow = ("Add these episodes", argv[:-1])
+            follow = ("Add these episodes", list(argv))
+            argv += ["--dry-run"] + (["--check"] if r.has("check") else [])
         raise Redirect(f"/job/{startjob(f'Episodes for show {sid}', argv, backurl=url, followup=follow)}")
     if action == "remove":
         if db("SELECT COUNT(*) FROM content WHERE showid = %s", (sid,))[0][0]:
@@ -1591,6 +1593,7 @@ def infobulk(r):
 <a class="btn" href="/browse?dirs=1&back={q('/fillers/infomercial?folderpick=1')}&dir={q(pick)}">Browse…</a>
 <label class="cb"><input type="checkbox" name="recursive"> subfolders too</label>
 <label class="cb"><input type="checkbox" name="dryrun" checked> dry run (just list what it finds)</label>
+<label class="cb" title="With a dry run: cut a few samples of each file the way a build would, to make sure playout can air it. Takes about a minute per file."><input type="checkbox" name="check"> and check playout can air them (slow)</label>
 <button class="go">Go</button></form>
 <p class="dim small">Every video file becomes an infomercial titled from its file name (rename any on its page), its slot
 its length rounded up to the next half hour. Files already in the library are skipped.</p></div>"""
@@ -1603,7 +1606,8 @@ def post_infobulk(r):
     argv = ["addcontent.py", "infomercials", folder] + (["--recursive"] if r.has("recursive") else [])
     follow = ("Add these infomercials", argv) if r.has("dryrun") else None
     jid = startjob(f"{'Look for' if follow else 'Add'} infomercials: {os.path.basename(folder.rstrip('/')) or folder}",
-                   argv + (["--dry-run"] if follow else []), backurl="/fillers/infomercial", followup=follow)
+                   argv + (["--dry-run"] + (["--check"] if r.has("check") else []) if follow else []),
+                   backurl="/fillers/infomercial", followup=follow)
     raise Redirect(f"/job/{jid}")
 
 

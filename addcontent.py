@@ -191,7 +191,28 @@ def infotitle(path):
     return re.sub(r"\s+", " ", name).strip() or os.path.basename(path)
 
 
-def addinfomercials(paths, recursive=False, dryrun=False):
+def checkfiles(files, audio=None):
+    """Try files the way a build cuts them (playout.py check) and list the
+    ones that would fail or have warnings."""
+    import playout as P
+    print()
+    print(f"checking that playout can air {len(files)} file{'s' if len(files) != 1 else ''} "
+          "(a few samples of each are cut the way a build would cut them)")
+    results = []
+    for f in files:
+        results.append((f, P.checkfile(f, audio=audio)))
+        sys.stdout.flush()
+    bad = [f for f, how in results if how == "fail"]
+    warn = [f for f, how in results if how == "warn"]
+    print()
+    print(f"check: {len(results) - len(bad) - len(warn)} OK, {len(warn)} with warnings, {len(bad)} would fail")
+    for label, group in (("would FAIL", bad), ("WARNING", warn)):
+        for f in group:
+            print(f"  {label}: {f}")
+    return results
+
+
+def addinfomercials(paths, recursive=False, dryrun=False, check=False):
     """Add every video file in the given folders (and files) as an infomercial,
     titled from its file name, its slot its length rounded up to the half
     hour. Files already in the library are skipped. Returns the new ids."""
@@ -207,6 +228,8 @@ def addinfomercials(paths, recursive=False, dryrun=False):
             print(f"skipped {p}: no such file or folder")
     have = {r[0] for r in dbquery("SELECT sourcepath FROM content WHERE type = 'infomercial'")}
     added, skipped = [], 0
+    if dryrun and check:
+        tocheck = [f for f in files if f not in have]
     for f in files:
         if f in have:
             skipped += 1
@@ -222,6 +245,8 @@ def addinfomercials(paths, recursive=False, dryrun=False):
     print(f"{'found' if dryrun else 'added'} {len(files) - skipped if dryrun else len(added)} infomercial"
           f"{'s' if (len(files) - skipped if dryrun else len(added)) != 1 else ''}"
           + (f"; {skipped} already in the library" if skipped else ""))
+    if dryrun and check and tocheck:
+        checkfiles(tocheck)
     return added
 
 
@@ -1745,6 +1770,8 @@ def main(argv):
     p.add_argument("timeslotlen", type=int, help="slot length in seconds, e.g. 1800 (30, 60 ... are taken as minutes)")
     p.add_argument("folder")
     p.add_argument("--dry-run", action="store_true", help="list what would be added, add nothing")
+    p.add_argument("--check", action="store_true", help="with --dry-run: also try each file the way a build "
+                                                         "cuts it (playout.py check)")
     _cropargs(p)
 
     p = sub.add_parser("episode", help="add one episode")
@@ -1770,6 +1797,8 @@ def main(argv):
     p.add_argument("paths", nargs="+", metavar="FOLDER_OR_FILE")
     p.add_argument("--recursive", action="store_true", help="look in subfolders too")
     p.add_argument("--dry-run", action="store_true", help="list what would be added")
+    p.add_argument("--check", action="store_true", help="with --dry-run: also try each file the way a build "
+                                                         "cuts it (playout.py check)")
 
     p = sub.add_parser("infomercial", help="add an infomercial (aired by 'infomercials' plan blocks)")
     p.add_argument("file")
@@ -1979,6 +2008,9 @@ def main(argv):
             print(f"S{ep[1]}E{ep[2]}  {ep[4]}  {ep[5]}")
         if a.dry_run:
             print(f"{len(eps)} episodes found (dry run, nothing added)")
+            if a.check and eps:
+                row = dbquery("SELECT audiolang FROM shows WHERE id = %s", (a.showid,))
+                checkfiles([ep[5] for ep in eps], (row[0][0] if row else None) or None)
         else:
             bulkaddeps(eps)
             print(f"{len(eps)} episodes added; run 'addcontent.py autogen' to find their breaks")
@@ -1990,7 +2022,7 @@ def main(argv):
     elif a.cmd == "infomercial":
         addinfomercial(a.title, a.file, a.slot, a.segments, a.description)
     elif a.cmd == "infomercials":
-        addinfomercials(a.paths, a.recursive, a.dry_run)
+        addinfomercials(a.paths, a.recursive, a.dry_run, a.check)
     elif a.cmd in ("commercial", "bumper", "testcard", "op", "ed"):
         category = getattr(a, "category", None)
         print("content id", addfiller(a.cmd, a.file, a.segments, category, *crop(), title=getattr(a, "title", None)))
