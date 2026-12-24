@@ -88,15 +88,32 @@ MAPVAR="CH_${CHANNEL}"
 if [ -z "$STREAM" ] && [ -n "${!MAPVAR:-}" ]; then
     STREAM="${!MAPVAR}"                   # this channel has an address of its own
 fi
+if [ -z "$STREAM" ] && [ -n "${STREAM_URL:-}" ]; then
+    # through a reverse proxy: the address pattern with the number in it, plus
+    # its login if one is set (tvremote.py builds the same addresses)
+    STREAM="$(STREAM_URL="$STREAM_URL" STREAM_USER="${STREAM_USER:-}" STREAM_PASS="${STREAM_PASS:-}" \
+        python3 -c 'import os, sys
+from urllib.parse import quote
+p, n = os.environ["STREAM_URL"], int(sys.argv[1])
+try:
+    url = p % n
+except (TypeError, ValueError):
+    url = p.replace("{n}", str(n))
+u = os.environ["STREAM_USER"]
+if u and url.startswith(("http://", "https://")) and "@" not in url.split("/")[2]:
+    s, r = url.split("://", 1)
+    url = s + "://" + quote(u, safe="") + ":" + quote(os.environ["STREAM_PASS"], safe="") + "@" + r
+print(url)' "$CHANNEL")"
+fi
 if [ -z "$STREAM" ]; then
     if [ -z "$SERVER" ]; then
-        echo "tvchannel: set SERVER (or STREAM) in $CONF" >&2
+        echo "tvchannel: set SERVER (or STREAM_URL, or STREAM) in $CONF" >&2
         sleep 30
         exit 1
     fi
     STREAM="http://${SERVER}:$((8000 + CHANNEL))/"
 fi
-echo "tvchannel: channel ${CHANNEL}, ${STREAM}"
+echo "tvchannel: channel ${CHANNEL}, $(printf '%s' "$STREAM" | sed -E 's#//[^/@]*@#//#')"   # (no password in the log)
 
 # mpv keeps running: if nothing arrives for 10 s, or the server can't be
 # reached, tvchannel.lua puts up colour bars and switches back to the channel

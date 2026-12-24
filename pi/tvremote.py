@@ -72,10 +72,52 @@ def mapped(conf):
     return sorted(int(k[3:]) for k, v in conf.items() if re.fullmatch(r"CH_\d+", k) and v)
 
 
+def withlogin(conf, url):
+    """An http(s) address with STREAM_USER/STREAM_PASS in it (for a reverse
+    proxy that asks for a login), as mpv takes them."""
+    user = conf.get("STREAM_USER", "")
+    if not user or not url.startswith(("http://", "https://")) or "@" in url.split("/")[2]:
+        return url
+    from urllib.parse import quote
+    scheme, rest = url.split("://", 1)
+    return f"{scheme}://{quote(user, safe='')}:{quote(conf.get('STREAM_PASS', ''), safe='')}@{rest}"
+
+
+def lineupurl(conf):
+    """Where the channel list is: LINEUP_URL, else the server's tuner (port 5004)."""
+    if conf.get("LINEUP_URL"):
+        return conf["LINEUP_URL"]
+    return f"http://{conf['SERVER']}:5004/lineup.json" if conf.get("SERVER") else None
+
+
+def fetchlineup(conf):
+    """The guide numbers in the lineup, or raises (OSError etc.) if it can't be read."""
+    url = lineupurl(conf)
+    if not url:
+        raise OSError("no SERVER or LINEUP_URL")
+    req = urllib.request.Request(url)
+    if conf.get("STREAM_USER"):
+        import base64
+        tok = base64.b64encode(f"{conf['STREAM_USER']}:{conf.get('STREAM_PASS', '')}".encode()).decode()
+        req.add_header("Authorization", "Basic " + tok)
+    with urllib.request.urlopen(req, timeout=5) as r:
+        return [int(float(c["GuideNumber"])) for c in json.load(r)]
+
+
 def streamurl(conf, n):
-    """Where channel n plays from: its own CH_n address, else the server's
-    port 8000+n. A udp address gets a receive timeout, as tvchannel.sh gives it."""
-    url = conf.get(f"CH_{n}") or (f"http://{conf['SERVER']}:{8000 + n}/" if conf.get("SERVER") else "")
+    """Where channel n plays from: its own CH_n address, else STREAM_URL with
+    the number in it (e.g. https://my.domain/tv/%03d/ through a reverse
+    proxy), else the server's port 8000+n. A udp address gets a receive
+    timeout, as tvchannel.sh gives it."""
+    if conf.get(f"CH_{n}"):
+        url = conf[f"CH_{n}"]
+    elif conf.get("STREAM_URL"):
+        try:
+            url = withlogin(conf, conf["STREAM_URL"] % n)
+        except (TypeError, ValueError):
+            url = withlogin(conf, conf["STREAM_URL"].replace("{n}", str(n)))
+    else:
+        url = f"http://{conf['SERVER']}:{8000 + n}/" if conf.get("SERVER") else ""
     if url.startswith("udp://") and "timeout=" not in url:
         url += ("&" if "?" in url else "?") + "timeout=10000000"
     return url
@@ -88,12 +130,10 @@ def validchannels(conf):
     then any number is allowed, so a box is never locked out."""
     listed = [int(n) for n in re.findall(r"\d+", conf.get("CHANNELS", ""))]
     if not listed:
-        if not conf.get("SERVER"):
+        if not lineupurl(conf):
             return set(mapped(conf)) or None
         try:
-            url = f"http://{conf['SERVER']}:5004/lineup.json"
-            with urllib.request.urlopen(url, timeout=5) as r:
-                listed = [int(float(c["GuideNumber"])) for c in json.load(r)]
+            listed = fetchlineup(conf)
         except (OSError, ValueError, KeyError, TypeError):
             return None
     return set(listed) | set(mapped(conf))
@@ -123,11 +163,9 @@ def channellist(conf):
     """The channels CH+/CH- step through, in order: CHANNELS if it's set, else
     the server's lineup plus any channels with their own address."""
     want = [int(n) for n in re.findall(r"\d+", conf.get("CHANNELS", ""))]
-    if not want and conf.get("SERVER"):
+    if not want and lineupurl(conf):
         try:
-            url = f"http://{conf['SERVER']}:5004/lineup.json"
-            with urllib.request.urlopen(url, timeout=5) as r:
-                want = [int(float(c["GuideNumber"])) for c in json.load(r)]
+            want = fetchlineup(conf)
         except (OSError, ValueError, KeyError, TypeError):
             want = [int(conf.get("CHANNEL", "1") or 1)] if mapped(conf) else []   # lineup unreachable
     if not conf.get("CHANNELS", "").strip():
