@@ -92,3 +92,15 @@ Settings are in `tvchannel.conf`, among them `AUDIO` for where the sound goes: `
 ## Command-line help
 
 Every tool lists its commands with `--help`, e.g. `python3 addcontent.py --help` or `python3 schedule.py plan --help`.
+
+## Checking files before adding them
+
+`playout.py check` tries files the way a build would cut them, without touching any channel:
+
+```
+python3 playout.py check "/path/to/Show/Season 1"           # every video file in the folder
+python3 playout.py check --audio eng episode.mkv           # with the audio language the channel will use
+python3 playout.py check --samples 5 --secs 30 episode.mkv # more and longer samples
+```
+
+For each file it shows the video and audio tracks and what playout will do with them (inverse telecine, deinterlace or neither; GPU or CPU decoding; which audio track airs). Then it cuts a few short samples with the build's own code and checks that each cut works, that the picture changes as often on air as in the source (no lost frames), that the source has no holes, and that the sound isn't silent. Each file gets OK, WARNING or FAIL; the command exits with 1 if any file failed.

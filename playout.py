@@ -11,7 +11,10 @@
 Channels are set up with channels.py, content added with addcontent.py, the
 schedule made with schedule.py; shared pieces are in lineartv.py.
 """
+import contextlib
 import io
+import tempfile
+from collections import Counter
 import json
 import math
 import os
@@ -1688,6 +1691,157 @@ def _finishjob(job, ok, reuse, done, queued, pipe=None, real=None):
         keepkey(dup, recipe)
         if reuse is not None:
             reuse["_count"] = reuse.get("_count", 0) + 1
+
+
+CHECK_EXTS = (".mkv", ".mp4", ".m4v", ".avi", ".mpg", ".mpeg", ".ts", ".m2ts", ".mov", ".webm", ".wmv", ".vob")
+
+
+def _changes(cmd):
+    """How many times the picture changes in ffmpeg's framemd5 output (and
+    how many frames it gave): repeated frames count once."""
+    out = subprocess.run(cmd, capture_output=True, text=True).stdout
+    last, changes, frames = None, 0, 0
+    for line in out.splitlines():
+        if line.startswith("#") or not line.strip():
+            continue
+        f = line.split(",")
+        if f[0].strip() != "0":                  # stream 0 only (video)
+            continue
+        frames += 1
+        if f[-1].strip() != last:
+            changes += 1
+            last = f[-1].strip()
+    return changes, frames
+
+
+def checkfile(path, samples=3, secs=20.0, audio=None):
+    """Try a file the way a build would cut it. Prints a report; returns
+    'ok', 'warn' or 'fail'."""
+    print(f"== {path}")
+    probs, warns = [], []
+    if not os.path.isfile(path):
+        print("   FAIL: no such file")
+        return "fail"
+    out = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+                          'stream=codec_name,width,height,r_frame_rate,avg_frame_rate,field_order,pix_fmt',
+                          '-show_entries', 'format=duration', '-of', 'json', path], capture_output=True, text=True).stdout
+    try:
+        info = json.loads(out)
+        v = (info.get("streams") or [{}])[0]
+        duration = float(info.get("format", {}).get("duration") or 0)
+    except ValueError:
+        v, duration = {}, 0.0
+    if not v or not duration:
+        print("   FAIL: ffprobe can't read its video or its length")
+        return "fail"
+    rate = _rate(v.get("avg_frame_rate")) or _rate(v.get("r_frame_rate"))
+    tracks = _streams(path, "a")
+    pick, nch = audiopick(path, audio)
+    print(f"   video: {v.get('codec_name')} {v.get('width')}x{v.get('height')}, {rate:.3f} fps, "
+          f"{v.get('pix_fmt')}, field order {v.get('field_order') or 'not set'}; {fmtsecs(duration)} long")
+    if tracks:
+        langs = ", ".join(f"#{i + 1} {t[3] or 'untagged'}{' (default)' if t[1] else ''}" for i, t in enumerate(tracks))
+        print(f"   audio: {langs}; airs #{pick + 1}" + (f" (asked for {audio})" if audio else ""))
+        if audio and not audio.startswith("#") and not any(t[3] == audio for t in tracks):
+            warns.append(f"no {audio} audio track; its default track would air")
+    else:
+        probs.append("no audio track")
+    scan = getscan(path)
+    dec = pickdecoder(path)
+    sw = swdecoder(path)
+    how = {"film": "film: pulldown undone (inverse telecine)", "i": "interlaced: deinterlaced to 59.94",
+           "p": "progressive"}.get(scan, scan)
+    print(f"   playout: {how}; decoded on " + (f"the GPU ({dec})" if dec else "the CPU" + (f" ({sw})" if sw else ""))
+          + ("; HDR, tone-mapped" if hdrkind(path) else "") + ("; bigger than HD" if _bigframes(path) else ""))
+    if sw is False:
+        probs.append("AV1 video, and this ffmpeg has no software AV1 decoder (libdav1d): no picture would come out")
+    if samples < 1:
+        samples = 1
+    length = min(secs, max(duration - 1.0, 1.0))
+    starts = ([max(0.0, duration * (i + 1) / (samples + 1) - length / 2) for i in range(samples)]
+              if duration > length * 1.5 else [0.0])
+    filters = buildfilters(path, 0, 0, 0, 0)
+    tmpdir = tempfile.mkdtemp(prefix="lineartv-check-")
+    try:
+        for n, a in enumerate(starts, 1):
+            b = min(a + length, duration)
+            tag = f"   sample {n} at {fmtsecs(a)}:"
+            outfile = os.path.join(tmpdir, f"s{n}.ts")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                ok = mkpart(path, outfile, f"{a:.3f}", f"{b:.3f}", 0, 0, 0, 0, 0, 0, None, WIDE_DEFAULT, audio, None)
+            if not ok:
+                probs.append(f"sample {n}: the cut failed")
+                print(f"{tag} the cut FAILED:")
+                for line in [l for l in buf.getvalue().splitlines() if l.strip()][-8:]:
+                    print("      " + line[:300])
+                continue
+            got = countframes(outfile)
+            # how often the picture changes: in the source as decoded, and after
+            # playout's own filters (before encoding, which blurs repeats)
+            src_ch, _ = _changes(['ffmpeg', '-v', 'error', '-nostdin', *(['-c:v', sw] if sw else []), '-ss', f"{a:.3f}",
+                                  '-i', path, '-t', f"{b - a:.3f}", '-map', f'0:v:{videopick(path)}', '-f', 'framemd5', '-'])
+            out_ch, _ = _changes(['ffmpeg', '-v', 'error', '-nostdin', *(['-c:v', sw] if sw else []), '-ss', f"{a:.3f}",
+                                  '-i', path, '-t', f"{b - a:.3f}", '-map', f'0:v:{videopick(path)}',
+                                  '-vf', ",".join(filters), '-f', 'framemd5', '-'])
+            span = max(b - a, 0.001)
+            sr, orr = src_ch / span, out_ch / span
+            expect = min(sr, 24.2) if scan == "film" else sr
+            line = f"{tag} cut OK ({got} frames); picture changes {sr:.1f}/s in the source, {orr:.1f}/s on air"
+            if expect > 2 and orr < 0.5 * expect:
+                probs.append(f"sample {n}: the picture changes only {orr:.1f} times a second on air "
+                             f"({sr:.1f} in the source): frames are being lost")
+                line += "  <- FRAMES LOST"
+            elif expect > 2 and orr < 0.93 * expect:
+                warns.append(f"sample {n}: the picture changes {orr:.1f} times a second on air, "
+                             f"{sr:.1f} in the source: some frames lost")
+                line += "  <- some frames lost"
+            # holes in the source's own frames (the film filters assume none)
+            pts = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', f'v:{videopick(path)}', '-read_intervals',
+                                  f"{a:.3f}%{b:.3f}", '-show_entries', 'packet=pts_time', '-of', 'csv=p=0', path],
+                                 capture_output=True, text=True).stdout.split()
+            try:
+                t = sorted(float(x.strip(",")) for x in pts if x.strip(",") not in ("", "N/A"))
+            except ValueError:
+                t = []
+            holes = [(x, y) for x, y in zip(t, t[1:]) if y - x > 0.15]
+            if holes:
+                warns.append(f"sample {n}: the source skips {len(holes)} time(s) (longest {max(y - x for x, y in holes):.2f}s): "
+                             + ("film clips may drift from the sound" if scan == "film" else "a jump in the picture"))
+                line += f"  <- source skips {len(holes)}x"
+            if pick is not None:
+                vol = subprocess.run(['ffmpeg', '-v', 'info', '-nostdin', '-i', outfile, '-map', '0:a:0', '-af', 'volumedetect',
+                                      '-f', 'null', '-'], capture_output=True, text=True).stderr
+                m = re.search(r"mean_volume:\s*(-?[\d.]+|-inf)", vol)
+                if m and (m.group(1) == "-inf" or float(m.group(1)) < -60):
+                    warns.append(f"sample {n}: the sound is silent")
+                    line += "  <- silent"
+            print(line)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    if probs:
+        print("   FAIL: " + "; ".join(probs))
+        return "fail"
+    if warns:
+        print("   WARNING: " + "; ".join(warns))
+        return "warn"
+    print("   OK: playout can air it")
+    return "ok"
+
+
+def checkpaths(paths, samples=3, secs=20.0, audio=None):
+    """checkfile for files, and for every video file in folders (recursively)."""
+    files = []
+    for p in paths:
+        if os.path.isdir(p):
+            for root, _, names in os.walk(p):
+                files += [os.path.join(root, n) for n in sorted(names) if n.lower().endswith(CHECK_EXTS)]
+        else:
+            files.append(p)
+    tally = Counter(checkfile(f, samples, secs, audio) for f in files)
+    if len(files) > 1:
+        print(f"{len(files)} files: {tally['ok']} OK, {tally['warn']} with warnings, {tally['fail']} failed")
+    return tally
 
 
 class _Replan(Exception):
@@ -3717,6 +3871,9 @@ def main(argv):
              "       playout.py serve CHANNEL [PORT]        serve one channel\n"
              "       playout.py stream CHANNEL [DEST]       push one channel as UDP to DEST\n"
              "       playout.py build CHANNEL YYYY-MM-DD    build the day file for that date\n"
+             "       playout.py check [--samples N] [--secs S] [--audio LANG] FILE|FOLDER ...\n"
+             "                                              try files the way a build cuts them, before\n"
+             "                                              adding them: OK, WARNING or FAIL for each\n"
              "       playout.py repair CHANNEL YYYY-MM-DD [HH:MM-HH:MM ...]\n"
              "                                              mend a built day file: cut again the clips\n"
              "                                              with no picture (or in those times) only\n"
@@ -3738,6 +3895,25 @@ def main(argv):
         return 0
     if cmd == "newsprep" and len(args) == 3 and args[0].isdigit():
         return newsprep(int(args[0]), args[1], args[2])
+    if cmd == "check" and args:
+        samples, secs, audio, paths = 3, 20.0, None, []
+        it = iter(args)
+        try:
+            for x in it:
+                if x == "--samples":
+                    samples = int(next(it))
+                elif x == "--secs":
+                    secs = float(next(it))
+                elif x == "--audio":
+                    from lineartv import audiopref
+                    audio = audiopref(next(it))
+                else:
+                    paths.append(x)
+        except (StopIteration, ValueError) as ex:
+            print(f"check: {ex or 'a value is missing'}")
+            return 2
+        tally = checkpaths(paths, samples, secs, audio)
+        return 1 if tally["fail"] else 0
     if cmd == "repair" and len(args) >= 2 and args[0].isdigit():
         try:
             date = datetime.strptime(args[1], "%Y-%m-%d").date()
