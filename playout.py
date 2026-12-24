@@ -3314,14 +3314,30 @@ def streamchannel(channel, dest=None, stop=None):
                           flush=True)
                 break
             if source == dayfile:
-                upcoming = [sl["start"] for sl in slots if sl["start"] > offset + 0.5 and (dayfile, sl["start"]) not in donenews]
+                upcoming = [sl for sl in slots if offset + 0.5 < sl["start"] < offset + runfor - 1
+                            and (dayfile, sl["start"]) not in donenews]
                 if upcoming:
-                    runfor = min(runfor, min(upcoming) - offset)   # stop on the slot's first frame
+                    # one run straight through the slots: day file, slot file, day
+                    # file... (no restart, so no pause); each slot file holds its
+                    # stand-in until a newscast is put in just before the slot
+                    listfile = None
+                    try:
+                        listfile = _newsrun(channel, dayfile, offset, upcoming, stop, tag)
+                    except Exception as ex:
+                        print(f"{tag}: news: couldn't set up the slots ({ex}); stopping at the next one instead",
+                              flush=True)
+                    if listfile:
+                        source = listfile
+                        for sl in upcoming:
+                            donenews.add((dayfile, sl["start"]))
+                    else:
+                        runfor = min(runfor, upcoming[0]["start"] - offset)   # stop on the slot's first frame
 
         cmd = ['ffmpeg', '-hide_banner', '-loglevel', 'warning', '-nostats',
                '-progress', 'pipe:1', '-stats_period', '1',
-               '-re'] + _noburst() + [
-               '-ss', f"{seek:.3f}", '-i', source,
+               '-re'] + _noburst() + (
+               ['-f', 'concat', '-safe', '0', '-i', source] if source.endswith(".txt") else
+               ['-ss', f"{seek:.3f}", '-i', source]) + [
                '-map', '0', '-c', 'copy',
                # insurance: repeat the decoder setup (SPS/PPS) at every keyframe
                # so a player tuning in mid-stream can start at the next one
@@ -3386,6 +3402,125 @@ def _noburst():
                              capture_output=True, text=True).stdout
         _NOBURST = ['-readrate_initial_burst', '0'] if 'readrate_initial_burst' in out else []
     return _NOBURST
+
+
+_STARTS = {}
+
+
+def _starttime(path):
+    """A TS file's first timestamp (ffmpeg's concat in/outpoints count from 0, not from it)."""
+    ident = _fileid(path)
+    if _STARTS.get(path, (None,))[0] != ident:
+        out = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=start_time', '-of', 'csv=p=0', path],
+                             capture_output=True, text=True).stdout.strip()
+        _STARTS[path] = (ident, float(out or 0))
+    return _STARTS[path][1]
+
+
+def _keyat(path, t, start):
+    """The keyframe that opens the clip at t seconds into a day file (its
+    timestamp; the join puts it a frame or so from where the list says)."""
+    out = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-read_intervals',
+                          f"{max(0, t - 1):.3f}%{t + 1:.3f}", '-show_entries', 'packet=pts_time,flags', '-of',
+                          'csv=p=0', path], capture_output=True, text=True).stdout
+    keys = []
+    for line in out.splitlines():
+        f = line.strip().strip(",").split(",")
+        if len(f) > 1 and "K" in f[1]:
+            try:
+                keys.append(float(f[0]))
+            except ValueError:
+                pass
+    want = start + t
+    k = min(keys, key=lambda x: abs(x - want)) if keys else None
+    return k if k is not None and abs(k - want) < 4 * FRAME else want
+
+
+def _newsrun(channel, dayfile, offset, slots, stop, tag):
+    """Set up one stream run through the coming news slots: a stand-in file per
+    slot (that slot's commercials, copied out of the day file), a concat list
+    (day file, slot, day file...) and a helper that puts the newest newscast
+    in each slot file shortly before it airs. Returns the list's path."""
+    st = _starttime(dayfile)
+    d = newsdir(channel)
+    os.makedirs(d, exist_ok=True)
+    base = os.path.basename(dayfile)[:-3]
+    keep = set()
+    lines, pos = [], st + offset
+    plan = []
+    for sl in slots:
+        a = _keyat(dayfile, sl["start"], st)
+        b = _keyat(dayfile, sl["start"] + sl["length"], st)
+        slotfile = f"{d}/.slot-{base}-{int(sl['start'])}.ts"
+        keep.add(slotfile)
+        tmp = slotfile + ".tmp"
+        cmd = ['ffmpeg', '-hide_banner', '-nostdin', '-y', '-ss', f"{a - st + 0.001:.6f}", '-i', dayfile,
+               '-map', '0', '-c', 'copy', '-t', f"{b - a:.6f}", '-muxdelay', '0', '-muxpreload', '0',
+               '-f', 'mpegts', tmp]
+        if subprocess.run(cmd, capture_output=True).returncode != 0:
+            raise RuntimeError(f"couldn't copy out the stand-in at {fmtsecs(sl['start'])}")
+        os.replace(tmp, slotfile)
+        lines += [f"file '{dayfile}'", f"inpoint {pos:.6f}", f"outpoint {a:.6f}",
+                  f"file '{slotfile}'", f"outpoint {b - a:.6f}"]
+        plan.append((sl, a, b, slotfile))
+        pos = b
+    lines += [f"file '{dayfile}'", f"inpoint {pos:.6f}"]
+    for f in glob.glob(f"{d}/.slot-*.ts"):             # slots of earlier runs
+        if f not in keep:
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+    listfile = f"{d}/.run-{base}.txt"
+    with open(listfile, "w") as f:
+        f.write("ffconcat version 1.0\n" + "\n".join(lines) + "\n")
+    threading.Thread(target=_newsfill, args=(channel, dayfile, st, plan, stop, tag), daemon=True).start()
+    return listfile
+
+
+NEWS_FILL_AHEAD = 20     # seconds before a slot its newscast is put in
+
+
+def _newsfill(channel, dayfile, st, plan, stop, tag):
+    """Shortly before each slot: the newest newscast (up to the slot's length,
+    then the rest of the stand-in) replaces the slot file's stand-in."""
+    daystart = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    for sl, a, b, slotfile in plan:
+        at = daystart + timedelta(seconds=sl["start"] - NEWS_FILL_AHEAD)
+        wait = (at - datetime.now()).total_seconds()
+        if wait > 0 and stop.wait(wait):
+            return
+        item = latestnews(channel)
+        if not item:
+            print(f"{tag}: news slot at {fmtsecs(sl['start'])}: no newscast new enough, the commercials play",
+                  flush=True)
+            continue
+        length = b - a
+        try:
+            have = float(gettime(item) or 0)
+        except (TypeError, ValueError):
+            have = 0
+        if have <= 0:
+            continue
+        lst, tmp = slotfile + ".txt", slotfile + ".fill.ts"
+        lines = [f"file '{item}'", f"outpoint {min(have, length) + _starttime(item):.6f}"]
+        if have < length - 0.5:                            # then the rest of the stand-in
+            lines += [f"file '{dayfile}'", f"inpoint {a + have:.6f}", f"outpoint {b:.6f}"]
+        with open(lst, "w") as f:
+            f.write("ffconcat version 1.0\n" + "\n".join(lines) + "\n")
+        cmd = ['ffmpeg', '-hide_banner', '-nostdin', '-y', '-f', 'concat', '-safe', '0', '-i', lst, '-map', '0',
+               '-c', 'copy', '-muxdelay', '0', '-muxpreload', '0', '-f', 'mpegts', tmp]
+        if subprocess.run(cmd, capture_output=True).returncode == 0:
+            os.replace(tmp, slotfile)
+            print(f"{tag}: news slot at {fmtsecs(sl['start'])}: {os.path.basename(item)}", flush=True)
+        else:
+            print(f"{tag}: news slot at {fmtsecs(sl['start'])}: couldn't put {os.path.basename(item)} in; "
+                  f"the commercials play", flush=True)
+        for f in (lst, tmp):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
 
 
 def newsslots(dayfile):
