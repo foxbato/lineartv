@@ -399,12 +399,18 @@ _SCAN = {}
 # the fields (fieldmatch; the odd leftover combed frame deinterlaced), the
 # repeated ones dropped (decimate): 23.976 clean frames, spread over 59.94 by
 # fps like broadcast film. Deinterlacing such material leaves combing.
-# fps=30000/1001 after repeatfields: decimate times its output from the frame
-# rate it's told, not the frames' timestamps, and some remuxes declare 59.94
-# (fields) for frames 1/29.97 s apart: told 59.94, the picture ran at double
-# speed, jerky and ever further ahead of the sound. It changes no frames.
-IVTC = ['repeatfields', 'fps=30000/1001', 'fieldmatch=order=auto:combmatch=full', 'yadif=deint=interlaced',
-        'decimate']
+# After repeatfields every frame is one 1/29.97 s frame, but its timestamps
+# can't be trusted: the frames it builds from the pulldown flags get poor
+# ones, and remuxes with a variable frame rate (DuckTales) or labelled 59.94
+# (Happy Days) make it worse. So the frames are simply numbered
+# (setpts=N*...), then fps=30000/1001 sets the rate decimate is told:
+# decimate times its output from the frame rate it's told, not the
+# timestamps (told 59.94, the picture ran at double speed). On numbered
+# frames fps drops nothing; going by the old timestamps it dropped some
+# (about 1 in 10 of Zelda's film frames; most of DuckTales': a few fps).
+IVTC = ['repeatfields', 'setpts=N*1001/30000/TB', 'fps=30000/1001', 'fieldmatch=order=auto:combmatch=full',
+        'yadif=deint=interlaced', 'decimate']
+IVTC_VERSION = 2        # in film clips' keys: when the film filters change, only film clips are cut again
 FILM_REPEATS = 0.15     # share of frames with a repeated field that means 3:2 pulldown (it's about 0.4)
 
 
@@ -1494,6 +1500,8 @@ def mkclips(channel, day, timeslot, segtable, reuse=None, logos=None):
             key = (seg[1], seg[2].replace(" ", ""),
                    (logo["path"], logo["at"], logo["w"], logo["x"], logo["y"], logo["secs"]) if logo else None,
                    audio, gain, comp)
+            if src and src[1] and os.path.isfile(src[1]) and getscan(src[1]) == "film":
+                key = key + (("film", IVTC_VERSION),)          # film clips are cut again when IVTC changes
             clipinfo = getclipinfo(seg[1])
             sourcepath = clipinfo[1] if clipinfo else None
             present = bool(sourcepath) and os.path.isfile(sourcepath)
