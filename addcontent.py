@@ -431,6 +431,10 @@ BLACK_LEVELS = {
 # (blackframe's threshold is a raw brightness where black is 16 and white 235, so
 #  it's set to match pix_th: 16 + pix_th * 219; normal keeps its old, tighter 32)
 BLACK_DEFAULT = 3
+# When the whole picture gives too few breaks, autogen looks again at its
+# middle only: this share of its width and height (the edges, where logos
+# sit, left out)
+CENTRE_SHARE = 0.7
 
 
 _CLIPLEN = {}
@@ -571,24 +575,43 @@ def segmentgen(sourcepath, timeslotlen, cutwide=False, crop=None, black=None, in
     first = FIRST_BREAK if firstbreak is None else firstbreak
     if first != FIRST_BREAK:
         print(f"  {name}: first break no sooner than {first / 60:g} min in")
-    cutafter = progs[0][0] + first             # counted from where the programme starts
-    later = progs[0][0] + FIRST_BREAK          # later breaks: as if the first were the default
-    cutpoints = []
-    for bstart, bend in blacks:
-        if cuts < 1:
-            break
-        if float(bstart) <= cutafter or not (inside(float(bstart)) and inside(float(bend))):
-            continue
-        cmd = ["ffmpeg", "-hwaccel", "cuda", "-ss", bstart, "-to", bend, "-i", sourcepath,
-               "-vf", f"{inpic}blackframe=amount={amount}:threshold={thresh}", "-an", "-f", "null", "-"]
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        times = re.findall(r'Parsed_blackframe[^\n]*?\st:([\d.]+)', result.stderr)
-        if times:
-            middle = times[(len(times) - 1) // 2]
-            cutpoints.append(round(float(bstart) + float(middle), 3))
-            cuts -= 1
-            later += 1400
-            cutafter = later
+    def findcuts(blacks, area):
+        """Break points from the black stretches (each checked frame by frame
+        within `area`, the crop filters in front of the check)."""
+        want, cutafter = cuts, progs[0][0] + first       # counted from where the programme starts
+        later = progs[0][0] + FIRST_BREAK                # later breaks: as if the first were the default
+        found = []
+        for bstart, bend in blacks:
+            if want < 1:
+                break
+            if float(bstart) <= cutafter or not (inside(float(bstart)) and inside(float(bend))):
+                continue
+            cmd = ["ffmpeg", "-hwaccel", "cuda", "-ss", bstart, "-to", bend, "-i", sourcepath,
+                   "-vf", f"{area}blackframe=amount={amount}:threshold={thresh}", "-an", "-f", "null", "-"]
+            result = subprocess.run(cmd, capture_output=True, text=True)
+            times = re.findall(r'Parsed_blackframe[^\n]*?\st:([\d.]+)', result.stderr)
+            if times:
+                middle = times[(len(times) - 1) // 2]
+                found.append(round(float(bstart) + float(middle), 3))
+                want -= 1
+                later += 1400
+                cutafter = later
+        return found
+
+    cutpoints = findcuts(blacks, inpic)
+    if len(cutpoints) < cuts:
+        # A channel logo (often reaching into the black border) or other
+        # graphic near the edge keeps break frames from being all black. A
+        # break is black everywhere, so look again at the middle of the
+        # picture only, leaving the edges out; the darkness needed stays the same.
+        centre = inpic + f"crop=trunc(iw*{CENTRE_SHARE}/2)*2:trunc(ih*{CENTRE_SHARE}/2)*2,"
+        cmd = ["ffmpeg", "-hwaccel", "cuda", "-i", sourcepath, "-vf", f"{centre}{detect}", "-an", "-f", "null", "-"]
+        err2 = subprocess.run(cmd, capture_output=True, text=True).stderr
+        again = findcuts(re.findall(r'black_start:\s*([\d.]+)\s+black_end:\s*([\d.]+)', err2), centre)
+        if len(again) > len(cutpoints):
+            print(f"  {name}: {len(again)} break{'s' if len(again) != 1 else ''} found by looking at the middle "
+                  f"of the picture only (a logo or graphic near its edge?); {len(cutpoints)} over the whole picture")
+            cutpoints = again
 
     if info is not None:
         info["breaks"] = len(cutpoints)
