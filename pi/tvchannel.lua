@@ -18,6 +18,9 @@
 --   retry   seconds between checks (default 5)
 --   start   seconds a channel has to start playing before it gets the bars (default 8)
 --   stall   seconds the picture may stand still before the bars (default 10)
+--   status  file saying whether the server can be reached, for tvremote's
+--           display (default /run/tvchannel/status): "err" while the stream's
+--           address can't be connected to at all, else "ok"
 --
 -- A channel the server knows but isn't airing accepts the connection and then
 -- sends nothing, so mpv never reports an error: without the start and stall
@@ -35,6 +38,7 @@ local black = mp.get_opt("tvchannel-black") or (bars or ""):gsub("[^/]*$", "blac
 local every = tonumber(mp.get_opt("tvchannel-retry") or "") or 5
 local startwait = tonumber(mp.get_opt("tvchannel-start") or "") or 8
 local stallwait = tonumber(mp.get_opt("tvchannel-stall") or "") or 10
+local statusfile = mp.get_opt("tvchannel-status") or "/run/tvchannel/status"
 local MINBYTES = 50000  -- a check counts the stream as back once this much arrives in 3 s
 
 local showing = nil     -- "stream", "bars" or "off" (standby): what mpv was last told to play
@@ -42,6 +46,22 @@ local checking = false
 local loadedat = 0      -- when the stream was last loaded
 local lastpos = nil     -- its playback position, and when that last moved
 local movedat = nil
+
+-- "err" or "ok" in the status file, written only when it changes
+local status = nil
+local function setstatus(what)
+    if what == status then
+        return
+    end
+    local f = io.open(statusfile .. ".tmp", "w")
+    if f then
+        f:write(what .. "\n")
+        f:close()
+        if os.rename(statusfile .. ".tmp", statusfile) then
+            status = what
+        end
+    end
+end
 
 -- black for standby: black.png if it's there, else one drawn by mpv itself
 local function blackscreen()
@@ -62,6 +82,7 @@ end
 
 local function back()
     mp.msg.warn("tvchannel: the stream is back")
+    setstatus("ok")
     load("stream")
 end
 
@@ -91,6 +112,13 @@ local function check()
         end
         local out = (result and result.stdout) or ""
         local code, got = out:match("^(%d+) (%d+)")
+        -- curl's code 000: no answer at all (no network, server down, wrong
+        -- address); any HTTP answer means the server is there
+        if code == "000" then
+            setstatus("err")
+        elseif code then
+            setstatus("ok")
+        end
         if code and code:match("^2%d%d") and tonumber(got) >= MINBYTES then
             back()
         elseif result and result.error_string == "init" then
@@ -151,6 +179,9 @@ end)
 
 mp.register_script_message("tvchannel-tune", function(url)
     if url and url ~= "" then
+        if url ~= stream then
+            setstatus("ok")     -- a new address: unknown until it's tried
+        end
         stream = url
         load("stream")
     end
@@ -160,6 +191,7 @@ end)
 mp.observe_property("time-pos", "number", function(_, pos)
     if showing == "stream" and pos and pos ~= lastpos then
         lastpos, movedat = pos, mp.get_time()
+        setstatus("ok")
     end
 end)
 
@@ -178,6 +210,8 @@ mp.add_periodic_timer(1, function()
 end)
 
 mp.add_periodic_timer(every, check)
+
+setstatus("ok")
 
 if not stream or stream == "" or not bars or bars == "" then
     mp.msg.error("tvchannel: tvchannel-stream and tvchannel-bars must be set")

@@ -11,7 +11,8 @@ The channels: CHANNELS="2 3 12" in tvchannel.conf, else the server's list of
 channels on the air (its tuner, port 5004), else just CHANNEL.
 
 A 7-segment display (TM1637, HT16K33 or MAX7219: DISPLAY= in tvchannel.conf,
-see tvdisplay.py) shows the channel number, like a cable box.
+see tvdisplay.py) shows the channel number, like a cable box, and Err while
+the server can't be reached (tvchannel.lua says so in /run/tvchannel/status).
 
 Any remote works: run  sudo tvremote.py --learn  once and press each button
 when asked. Remotes the kernel already knows (e.g. Windows Media Center ones)
@@ -31,6 +32,7 @@ CONF_PATHS = ("/boot/firmware/tvchannel.conf", "/boot/tvchannel.conf")
 KEYS_PATHS = ("/boot/firmware/tvremote.keys", "/boot/tvremote.keys")
 STATE = "/var/lib/tvremote/channel"          # last channel, read by tvchannel.sh at start
 MPV_SOCKET = "/run/tvchannel/mpv.sock"
+STATUS = "/run/tvchannel/status"             # "err" while the server can't be reached (tvchannel.lua)
 DIGIT_WAIT = 2.0       # seconds after the last digit before tuning
 MAX_DIGITS = 3
 OSD_SECS = 3.0
@@ -210,9 +212,13 @@ class Tuner:
         self.tuned_at = 0.0
         self.saved = current
         self.display = display                # a 7-segment display (tvdisplay), or None
+        self.err = False                      # the server can't be reached: the display reads Err
+        self.pressed_at = None                # last button press (Err waits until its number has shown)
+        self.shown = None
         self.showdisplay(str(current))
 
     def showdisplay(self, text):
+        self.shown = text
         if self.display is not None:
             try:
                 self.display.show(text)
@@ -259,7 +265,14 @@ class Tuner:
         else:
             self.showdisplay("")
 
+    def seterr(self, err, now):
+        """The player says the server can't (err) or can be reached."""
+        if err != self.err:
+            self.err = err
+            self.tick(now)
+
     def press(self, action, now):
+        self.pressed_at = now
         if action == "power":
             self.power(self.standby, now)
             return
@@ -302,6 +315,13 @@ class Tuner:
         if self.restore_at is not None and now >= self.restore_at and not self.digits:
             self.restore_at = None
             self.showdisplay(str(self.current))
+        # Err while the server can't be reached, once a pressed button's number has had its time
+        if not self.standby and not self.digits and self.restore_at is None:
+            settled = self.pressed_at is None or now - self.pressed_at >= OSD_SECS
+            if self.err and settled and self.shown != "Err":
+                self.showdisplay("Err")
+            elif not self.err and self.shown == "Err":
+                self.showdisplay(str(self.current))
         if self.current != self.saved and now - self.tuned_at >= SAVE_AFTER:
             self.save(self.current)
             self.saved = self.current
@@ -384,6 +404,15 @@ def mpvsender(path=MPV_SOCKET):
         print(f"tvremote: the player isn't answering ({path}); is tvchannel running?", flush=True)
         return False
     return send
+
+
+def readstatus():
+    """True if the player says the server can't be reached."""
+    try:
+        with open(STATUS) as f:
+            return f.read().strip() == "err"
+    except OSError:
+        return False
 
 
 def _statestamp():
@@ -600,6 +629,7 @@ def main(argv):
         action = presses.tick(now)
         if action:
             tuner.press(action, now)
+        tuner.seterr(readstatus(), now)
         tuner.tick(now)
         stamp = _statestamp()
         if stamp != seen:                     # tvtune changed channel: follow it
@@ -612,6 +642,7 @@ def main(argv):
                 if n != tuner.current:
                     tuner.previous, tuner.current, tuner.saved = tuner.current, n, n
                 tuner.standby = False         # tuning wakes the player from standby
+                tuner.pressed_at = now        # its number shows a while, even if the server is lost
                 tuner.showdisplay(str(n))
 
 
