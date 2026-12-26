@@ -2873,13 +2873,15 @@ def post_day_edit(r, n):
         date = parsedate(ds)
         newdate = parsedate(r.f("newdate")) if r.f("newdate") else None
         otherdate = parsedate(r.f("otherdate")) if r.f("otherdate") else None
-        contentid = intarg(r.f("contentid"), "content id", 1) if cmd in ("replace", "add") else None
+        showid = intarg(r.f("showid"), "show id", 1) if cmd in ("replace", "add") and r.f("showid") else None
+        contentid = (intarg(r.f("contentid"), "content id", 1)
+                     if cmd in ("replace", "add") and showid is None else None)
     except SystemExit as ex:
         back(url, False, str(ex))
     tm = r.f("time").strip()
 
     def edit():
-        touched = S.schedit(cmd, ch, date, tm, contentid=contentid, newtime=r.f("newtime").strip(),
+        touched = S.schedit(cmd, ch, date, tm, contentid=contentid, showid=showid, newtime=r.f("newtime").strip(),
                             newdate=newdate, othertime=r.f("othertime").strip(), otherdate=otherdate)
         for d in touched:
             S.wipewarning(ch, d)
@@ -2959,6 +2961,34 @@ def page_pick(r, n):
                 f'<td><button form="pickf" name="contentid" value="{cid}" class="go">{"Put here" if mode == "replace" else "Add"}</button></td></tr>')
     if found and not res:
         res = '<tr><td class="dim">none</td></tr>'
+    # any episode of a show: the shows found (and the one in the slot now)
+    shows = {}
+    if cur and cur["type"] == "show" and cur["contentid"]:
+        sid = db("SELECT c.showid, s.title, s.timeslotlen FROM content c JOIN shows s ON s.id = c.showid "
+                 "WHERE c.id = %s", (cur["contentid"],))
+        if sid:
+            shows[sid[0][0]] = (sid[0][1], sid[0][2])
+    if text:
+        like = f"%{text}%"
+        for sid, stitle, slot in db("SELECT id, title, timeslotlen FROM shows WHERE title LIKE %s ORDER BY title "
+                                    "LIMIT 50", (like,)):
+            shows[sid] = (stitle, slot)
+    for cid, ctype, stitle, se, ep, ctitle, slot, year, showid in found:
+        if ctype == "show" and showid is not None and showid not in shows:
+            shows[showid] = (stitle, None)
+    anyrows = ""
+    for sid, (stitle, slot) in shows.items():
+        if slot is None:
+            got = db("SELECT timeslotlen FROM shows WHERE id = %s", (sid,))
+            slot = got[0][0] if got else None
+        fit = "" if not slot or slot <= room else f'<span class="tag bad">{(slot - room) // 60} min too long</span>'
+        anyrows += (f'<tr><td>{e(stitle)}</td><td class="num">{mins(slot)}</td><td>{fit}</td>'
+                    f'<td><button form="pickf" name="showid" value="{sid}" class="go">'
+                    f'{"Any episode here" if mode == "replace" else "Add any episode"}</button></td></tr>')
+    anypanel = (f'<h2>Any episode of a show</h2><div class="panel"><table><tr><th>show</th><th class="num">slot</th>'
+                f'<th></th><th></th></tr>{anyrows}</table><p class="dim small">The episode is picked for you: a serial '
+                f'show gets the one after its last airing on this channel, any other show the one it has gone '
+                f'longest without here.</p></div>') if anyrows else ""
     what = (f"Replace {tm} <b>{e(S.title(cur))}</b> ({mins(cur['length'])})" if mode == "replace"
             else "Add a programme")
     body = f"""<div class="crumbs"><a href="/day/{ch}?date={ds}">Channel {ch} · {date:%A %Y-%m-%d}</a></div>
@@ -2970,6 +3000,7 @@ def page_pick(r, n):
 <form method="get" action="/day/{ch}/pick" class="row" style="margin-top:12px">
 <input type="hidden" name="mode" value="{mode}"><input type="hidden" name="date" value="{ds}"><input type="hidden" name="time" value="{e(tm)}">
 <label>Search titles<input name="q" class="l" value="{e(text)}" autofocus></label><button>Search</button></form>
+{anypanel}
 <h2>{heading}</h2><div class="panel"><table><tr><th class="num">id</th><th>title</th><th class="num">slot</th><th></th><th></th></tr>
 {res or '<tr><td class="dim" colspan=5>Search above.</td></tr>'}</table></div>"""
     return layout("Pick", body, "now", r.msg)

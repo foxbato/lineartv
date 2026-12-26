@@ -160,11 +160,79 @@ def rowfields(r):
     return dict(zip(keys, full))
 
 
-def schedit(cmd, ch, date, time, contentid=None, newtime=None, newdate=None, othertime=None, otherdate=None):
+YEARDAYS = 53 * 7      # the schedule repeats yearly, by ISO week and weekday
+SPREAD = 7 * 86400     # anyepisode: a serial skips episodes airing this close to the slot
+
+
+def _yearpos(week, day):
+    """A schedule row's place in the yearly cycle, in days."""
+    d = (day or "")[:3].lower()
+    return (int(week) - 1) * 7 + (DAYNAMES.index(d) if d in DAYNAMES else 0)
+
+
+def anyepisode(ch, date, time, showid, skip=None):
+    """The episode of a show to put in a slot when no particular one is
+    asked for. A serial show gets the episode after the one it aired last
+    (before this slot) on the channel, so the story carries on. Any other
+    show gets the episode it has gone longest without, counting airings
+    before and after the slot (never-aired ones first, a random one of
+    those). A serial skips episodes that air within a week of the slot
+    (no repeat the same day); if every one does, the other rule applies. skip: the schedule row being replaced, left out of the count.
+    Returns a content id; SystemExit if the show has no episodes."""
+    sh = dbquery("SELECT id, title, timeslotlen, serial FROM shows WHERE id = %s", (int(showid),))
+    if not sh:
+        raise SystemExit(f"no show with id {showid}")
+    sid, title, slot, serial = sh[0]
+    eps = list(geteps(sid, slot, "none")) if slot else []
+    if not eps:     # none at the show's slot length: any of its episodes
+        eps = list(dbquery("SELECT id,showid,seasonid,episodeid,timeslotlen,title,description FROM content "
+                           "WHERE showid = %s AND type = 'show' AND timeslotlen > 0 ORDER BY seasonid, episodeid",
+                           (sid,)))
+    if not eps:
+        raise SystemExit(f"{title} has no episodes")
+    eps.sort(key=lambda e: (e[2] or 0, e[3] or 0))
+    week, day = dateinfo(date)
+    here = _yearpos(week, day) * 86400 + hmtosec(time)
+    whole = YEARDAYS * 86400
+    offsets = {}            # content id -> [seconds from this slot, -half year .. +half year]
+    for rid, cid, w, d, h, m in dbquery("SELECT id, contentid, week, day, hour, minute FROM schedule "
+                                        "WHERE channel = %s AND showid = %s AND type = 'show'", (int(ch), sid)):
+        if rid == skip or cid is None:
+            continue
+        off = (_yearpos(w, d) * 86400 + int(h) * 3600 + int(m) * 60 - here) % whole
+        if off > whole // 2:
+            off -= whole
+        offsets.setdefault(cid, []).append(off)
+    ids = [e[0] for e in eps]
+    gap = {cid: min(abs(o) for o in offsets[cid]) if cid in offsets else float("inf") for cid in ids}
+    if serial == 1:
+        before = [(max(o for o in offs if o < 0), cid) for cid, offs in offsets.items()
+                  if cid in ids and any(o < 0 for o in offs)]
+        first = ids.index(max(before)[1]) + 1 if before else 0
+        # in order from there, skipping any that air within a week of the slot
+        for i in range(len(ids)):
+            cid = ids[(first + i) % len(ids)]
+            if gap[cid] >= SPREAD:
+                return cid
+    best = max(gap.values())
+    return random.choice([cid for cid in ids if gap[cid] == best])
+
+
+def schedit(cmd, ch, date, time, contentid=None, newtime=None, newdate=None, othertime=None, otherdate=None,
+            showid=None):
     """One hand edit of a day's schedule: replace / add / remove / move /
     swap. Returns the dates it touched. Raises SystemExit or ValueError
-    with the reason if it can't be done."""
+    with the reason if it can't be done. For replace and add, showid in
+    place of contentid: an episode of that show is chosen (anyepisode)."""
     touched = [date]
+    if cmd in ("replace", "add") and contentid is None:
+        if showid is None:
+            raise SystemExit("give an episode (content id) or a show")
+        skip = rowat(ch, date, time)["id"] if cmd == "replace" else None
+        contentid = anyepisode(ch, date, time, showid, skip)
+        f = contentfields(contentid)
+        print(f"picked {f['showtitle']} S{(f['seasonid'] or 0):02d}E{(f['episodeid'] or 0):02d} "
+              f"{f['episodetitle'] or ''} (#{contentid})".rstrip())
     if cmd == "replace":
         r = rowat(ch, date, time)
         setfields(r["id"], contentfields(contentid))
@@ -1418,7 +1486,13 @@ def main(argv):
         p.add_argument("date")
         p.add_argument("time", help="HH:MM")
         for a, h in extra:
-            p.add_argument(a, help=h, **({"type": int} if a == "contentid" else {}))
+            if a == "contentid":
+                p.add_argument(a, help=h, type=int, nargs="?")
+                p.add_argument("--show", type=int, metavar="SHOWID",
+                               help="instead of a content id: any episode of this show (the next one for a "
+                                    "serial, else the one it has gone longest without)")
+            else:
+                p.add_argument(a, help=h)
         p.add_argument("--rebuild", action="store_true",
                        help="rebuild the day file if it's already built (today/tomorrow)")
         return p
@@ -1501,7 +1575,10 @@ def main(argv):
         showday(a.channel, date)
         return 0
 
+    if a.cmd in ("replace", "add") and (a.contentid is None) == (a.show is None):
+        raise SystemExit("give a content id or --show SHOWID (one of them)")
     touched = schedit(a.cmd, a.channel, date, a.time, contentid=getattr(a, "contentid", None),
+                      showid=getattr(a, "show", None),
                       newtime=getattr(a, "newtime", None),
                       newdate=parsedate(a.to_date) if getattr(a, "to_date", None) else None,
                       othertime=getattr(a, "othertime", None),
