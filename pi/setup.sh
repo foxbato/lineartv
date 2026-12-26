@@ -52,12 +52,18 @@
 # A remote's POWER button does the same (teach it with tvremote.py --learn).
 #   --power-button=GPIO         another pin
 #   --power-button=none         take it out again
+# --diag-button adds a DIAG button on GPIO 16 (pin 36, GND on pin 34): it
+# shows the box's IP address on the display one octet at a time (the TV shows
+# it whole), then the CPU temperature. Press it again, or any button, to stop.
+# A remote's button can do the same (teach DIAG with tvremote.py --learn).
+#   --diag-button=GPIO          another pin
+#   --diag-button=none          take it out again
 set -euo pipefail
 
 die() { echo "setup: $*" >&2; exit 1; }
 
 [ "$EUID" -eq 0 ] || die "run with sudo"
-USAGE="usage: sudo $0 [CHANNEL(1-254) SERVER] [--readonly] [--no-console | --console] [--ir[=GPIO]] [--display=TYPE] [--buttons[=CHUP,CHDOWN[,INFO]]] [--power-button[=GPIO]]"
+USAGE="usage: sudo $0 [CHANNEL(1-254) SERVER] [--readonly] [--no-console | --console] [--ir[=GPIO]] [--display=TYPE] [--buttons[=CHUP,CHDOWN[,INFO]]] [--power-button[=GPIO]] [--diag-button[=GPIO]]"
 CH=""
 SERVER=""
 if [ -n "${1:-}" ] && [[ "$1" != --* ]]; then     # CHANNEL SERVER given
@@ -74,6 +80,7 @@ DISP=""               # 7-segment display (--display): tm1637, ht16k33, max7219,
 DISPPINS=""
 BUTTONS=""            # GPIOs of push buttons on the box (--buttons): CH+,CH-[,INFO], or none
 POWERPIN=""           # GPIO of a shutdown button (--power-button), or none
+DIAGPIN=""            # GPIO of a diagnostics button (--diag-button), or none
 for arg in "$@"; do
     case "$arg" in
         --readonly)   READONLY=1 ;;
@@ -94,6 +101,10 @@ for arg in "$@"; do
         --power-button=*) POWERPIN="${arg#--power-button=}"
                           [ "$POWERPIN" = none ] || { [[ "$POWERPIN" =~ ^[0-9]+$ ]] && (( POWERPIN <= 27 )); } \
                               || die "--power-button=GPIO: a GPIO number, 0-27 (or none)" ;;
+        --diag-button)    DIAGPIN=16 ;;
+        --diag-button=*)  DIAGPIN="${arg#--diag-button=}"
+                          [ "$DIAGPIN" = none ] || { [[ "$DIAGPIN" =~ ^[0-9]+$ ]] && (( DIAGPIN <= 27 )); } \
+                              || die "--diag-button=GPIO: a GPIO number, 0-27 (or none)" ;;
         *)            die "$USAGE" ;;
     esac
 done
@@ -177,7 +188,8 @@ fi
 # --- buttons on the box -------------------------------------------------------
 # Pins already taken: the IR receiver's, and the display's (this run's choice,
 # else what tvchannel.conf has).
-pinsinuse() {
+pinsinuse() {   # pinsinuse [LABELS]: "GPIO what" lines; buttons labelled tv-LABELS (a regex) left out
+    local skip="${1:-^$}"
     local ir="$IRPIN" d="$DISP" dp="$DISPPINS" conf="$BOOT/tvchannel.conf"
     [ -n "$ir" ] || ir="$(sed -nE 's/^dtoverlay=gpio-ir.*gpio_pin=([0-9]+).*/\1/p' "$CFG" | head -n 1)"
     [ -n "$ir" ] || ! grep -qE '^dtoverlay=gpio-ir' "$CFG" || ir=18      # the overlay's own default
@@ -186,28 +198,34 @@ pinsinuse() {
         d="$(sed -nE 's/^DISPLAY=\"?([a-z0-9]*).*/\1/p' "$conf" | tail -n 1)"
         [ -n "$dp" ] || dp="$(sed -nE 's/^DISPLAY_PINS=\"?([0-9, ]+).*/\1/p' "$conf" | tail -n 1)"
     fi
+    sed -nE 's/^dtoverlay=gpio-key,gpio=([0-9]+),.*label=tv-([a-z]+)$/\1 \2/p' "$CFG" \
+        | awk -v skip="^($skip)\$" '$2 !~ skip {
+              n = $2 == "chup" ? "CH+" : $2 == "chdown" ? "CH-" : $2 == "info" ? "INFO" : $2 == "diag" ? "diagnostics" : $2
+              print $1, n " button" }'
     case "$d" in
         tm1637)  for p in ${dp:-23,24}; do echo "${p//,/ }"; done | tr ' ' '\n' | grep -E '^[0-9]+$' | sed 's/$/ display/' ;;
         ht16k33) printf '2 display (I2C)\n3 display (I2C)\n' ;;
         max7219) printf '%s display (SPI)\n' 7 8 9 10 11 ;;
     esac
 }
-checkpin() {   # checkpin GPIO WHAT
+checkpin() {   # checkpin GPIO WHAT [LABELS]: LABELS (regex) are the buttons being replaced
     local hit
-    hit="$(pinsinuse | awk -v p="$1" '$1 == p { $1 = ""; print substr($0, 2); exit }')"
+    hit="$(pinsinuse "${3:-}" | awk -v p="$1" '$1 == p { $1 = ""; print substr($0, 2); exit }')"
     [ -z "$hit" ] || die "$2 on GPIO $1: that pin is the ${hit}'s; pick another"
 }
 if [ -n "$BUTTONS" ]; then
-    sed -i -E '/^dtoverlay=gpio-key,.*label=tv-(chup|chdown|info)$/d' "$CFG"
     if [ "$BUTTONS" = none ]; then
+        sed -i -E '/^dtoverlay=gpio-key,.*label=tv-(chup|chdown|info)$/d' "$CFG"
         echo "setup: buttons on the box taken out (from the next boot)"
     else
         IFS=, read -r BUP BDOWN BINFO <<< "$BUTTONS"
         [ "$BUP" != "$BDOWN" ] && [ "$BINFO" != "$BUP" ] && [ "$BINFO" != "$BDOWN" ] || die "--buttons: each button needs its own GPIO"
         for p in $BUP $BDOWN $BINFO; do (( p <= 27 )) || die "--buttons: GPIO $p doesn't exist (0-27)"; done
-        checkpin "$BUP" "the CH+ button"; checkpin "$BDOWN" "the CH- button"
-        [ -z "$BINFO" ] || checkpin "$BINFO" "the INFO button"
+        checkpin "$BUP" "the CH+ button" "chup|chdown|info"; checkpin "$BDOWN" "the CH- button" "chup|chdown|info"
+        [ -z "$BINFO" ] || checkpin "$BINFO" "the INFO button" "chup|chdown|info"
         case ",$BUTTONS," in *",$POWERPIN,"*) [ -z "$POWERPIN" ] || die "--power-button and --buttons both on one GPIO" ;; esac
+        case ",$BUTTONS," in *",$DIAGPIN,"*) [ -z "$DIAGPIN" ] || die "--diag-button and --buttons both on one GPIO" ;; esac
+        sed -i -E '/^dtoverlay=gpio-key,.*label=tv-(chup|chdown|info)$/d' "$CFG"
         # pressed = pin to ground: active low, the Pi's pull-up; 402/403/358 = KEY_CHANNELUP/DOWN/INFO
         addline "dtoverlay=gpio-key,gpio=${BUP},active_low=1,gpio_pull=up,keycode=402,label=tv-chup"
         addline "dtoverlay=gpio-key,gpio=${BDOWN},active_low=1,gpio_pull=up,keycode=403,label=tv-chdown"
@@ -217,14 +235,28 @@ if [ -n "$BUTTONS" ]; then
 fi
 if [ -n "$POWERPIN" ]; then
     # (gpio-shutdown: what an earlier setup.sh used, which shut the Pi down)
-    sed -i -E '/^dtoverlay=gpio-shutdown/d; /^dtoverlay=gpio-key,.*label=tv-power$/d' "$CFG"
     if [ "$POWERPIN" = none ]; then
+        sed -i -E '/^dtoverlay=gpio-shutdown/d; /^dtoverlay=gpio-key,.*label=tv-power$/d' "$CFG"
         echo "setup: power button taken out (from the next boot)"
     else
-        checkpin "$POWERPIN" "the power button"
+        checkpin "$POWERPIN" "the power button" "power"
+        sed -i -E '/^dtoverlay=gpio-shutdown/d; /^dtoverlay=gpio-key,.*label=tv-power$/d' "$CFG"
         # 116 = KEY_POWER; logind is told to ignore it (below), tvremote makes it standby
         addline "dtoverlay=gpio-key,gpio=${POWERPIN},active_low=1,gpio_pull=up,keycode=116,label=tv-power"
         echo "setup: power button on GPIO $POWERPIN: standby on/off (from the next boot)"
+    fi
+fi
+if [ -n "$DIAGPIN" ]; then
+    if [ "$DIAGPIN" = none ]; then
+        sed -i -E '/^dtoverlay=gpio-key,.*label=tv-diag$/d' "$CFG"
+        echo "setup: diagnostics button taken out (from the next boot)"
+    else
+        [ "$DIAGPIN" != "$POWERPIN" ] || die "--diag-button and --power-button both on one GPIO"
+        checkpin "$DIAGPIN" "the diagnostics button" "diag"
+        sed -i -E '/^dtoverlay=gpio-key,.*label=tv-diag$/d' "$CFG"
+        # 141 = KEY_SETUP: tvremote shows the diagnostics
+        addline "dtoverlay=gpio-key,gpio=${DIAGPIN},active_low=1,gpio_pull=up,keycode=141,label=tv-diag"
+        echo "setup: diagnostics button on GPIO $DIAGPIN: IP address and temperature on the display (from the next boot)"
     fi
 fi
 # drop [all] headings left with nothing under them, and the blank lines before them

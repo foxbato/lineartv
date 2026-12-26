@@ -24,6 +24,7 @@ import os
 import re
 import selectors
 import socket
+import subprocess
 import sys
 import time
 import urllib.request
@@ -40,10 +41,12 @@ SAVE_AFTER = 10.0      # seconds on a channel before it's remembered (no writes 
 REPEAT_GAP = 0.25      # an IR code again within this is the button still held, not a new press
 HOLD_REPEAT = 0.5      # CH+/CH- held this long starts repeating
 
-ACTIONS = ("1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "chup", "chdown", "ok", "last", "info", "power")
+ACTIONS = ("1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "chup", "chdown", "ok", "last", "info", "power",
+           "diag")
 LEARN_NAMES = {"chup": "CH+ (channel up)", "chdown": "CH- (channel down)", "ok": "OK / Enter",
                "last": "LAST / Recall (previous channel)", "info": "INFO / Display",
-               "power": "POWER (standby: picture and display off)"}
+               "power": "POWER (standby: picture and display off)",
+               "diag": "DIAG / Setup (the box's IP address etc. on the display)"}
 
 # keys the kernel or a keyboard already reports
 KEYMAP = {**{f"KEY_{d}": d for d in "0123456789"}, **{f"KEY_NUMERIC_{d}": d for d in "0123456789"},
@@ -53,7 +56,8 @@ KEYMAP = {**{f"KEY_{d}": d for d in "0123456789"}, **{f"KEY_NUMERIC_{d}": d for 
           "KEY_ENTER": "ok", "KEY_KPENTER": "ok", "KEY_OK": "ok", "KEY_SELECT": "ok",
           "KEY_LAST": "last", "KEY_PREVIOUS": "last", "KEY_BACK": "last", "KEY_BACKSPACE": "last",
           "KEY_INFO": "info", "KEY_I": "info", "KEY_EPG": "info",
-          "KEY_POWER": "power", "KEY_SLEEP": "power", "KEY_STANDBY": "power"}
+          "KEY_POWER": "power", "KEY_SLEEP": "power", "KEY_STANDBY": "power",
+          "KEY_SETUP": "diag", "KEY_HELP": "diag"}       # KEY_SETUP: setup.sh --diag-button
 
 
 def readconf():
@@ -177,6 +181,62 @@ def channellist(conf):
     return sorted(set(n for n in want if 1 <= n <= 254))
 
 
+def serverhost(conf):
+    """The server's host name, from SERVER or the lineup/stream address."""
+    if conf.get("SERVER"):
+        return conf["SERVER"]
+    for k in ("LINEUP_URL", "STREAM_URL"):
+        m = re.match(r"[a-z]+://(?:[^@/]*@)?(\[[^]]+\]|[^:/]+)", conf.get(k, ""))
+        if m:
+            return m.group(1).strip("[]")
+    return None
+
+
+def localip(conf):
+    """This box's IPv4 address: the one it reaches the server from (no packet
+    is sent), else the first one the system has. None if it has none."""
+    host = serverhost(conf)
+    for target in ([host] if host else []) + ["192.0.2.1"]:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sk:
+                sk.connect((target, 9))
+                ip = sk.getsockname()[0]
+                if ip and not ip.startswith("0."):
+                    return ip
+        except OSError:
+            pass
+    try:
+        out = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=2).stdout.split()
+        return next((a for a in out if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", a)), None)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def cputemp():
+    """The Pi's CPU temperature in whole degrees C, or None."""
+    try:
+        return round(int(open("/sys/class/thermal/thermal_zone0/temp").read()) / 1000)
+    except (OSError, ValueError):
+        return None
+
+
+def diagpages(conf):
+    """What DIAG shows: [(display text, on-screen text, seconds)]. The IP
+    address one octet at a time (the TV shows it whole), then the CPU
+    temperature."""
+    ip = localip(conf)
+    if ip:
+        octets = ip.split(".")
+        pages = [("IP", ip, 1.0)] + [(o + ("." if i < len(octets) - 1 else ""), ip, 1.5)
+                                     for i, o in enumerate(octets)]
+    else:
+        pages = [("IP", "no IP address", 1.0), ("none", "no IP address", 1.5)]
+    t = cputemp()
+    if t is not None:
+        pages.append((f"t{t:>3}", f"CPU {t}C", 1.5))
+    return pages
+
+
 def loadkeys():
     """Learned codes: {scancode (int): action}."""
     keys = {}
@@ -197,7 +257,7 @@ class Tuner:
     """What the buttons do. send(list) gives mpv a command; save(n) remembers
     the channel. Times are passed in, so this can be tried without a Pi."""
 
-    def __init__(self, channels, current, url, send, save=None, display=None, check=None):
+    def __init__(self, channels, current, url, send, save=None, display=None, check=None, diag=None):
         self.channels = channels
         self.check = check or (lambda n: True)   # is a typed number a real channel?
         self.restore_at = None                # when the display goes back from "--" to the channel
@@ -215,6 +275,9 @@ class Tuner:
         self.err = False                      # the server can't be reached: the display reads Err
         self.pressed_at = None                # last button press (Err waits until its number has shown)
         self.shown = None
+        self.diaginfo = diag or (lambda: [])   # DIAG's pages: [(display text, on-screen text, seconds)]
+        self.diag = None                      # the DIAG pages still to show, while they're showing
+        self.diag_next = 0.0
         self.showdisplay(str(current))
 
     def showdisplay(self, text):
@@ -271,8 +334,35 @@ class Tuner:
             self.err = err
             self.tick(now)
 
+    def showdiag(self, now):
+        """The next DIAG page, or back to the channel after the last."""
+        if not self.diag:
+            self.diag = None
+            self.showdisplay("Err" if self.err else str(self.current))
+            return
+        text, screen, secs = self.diag.pop(0)
+        self.send(["script-message", "tvchannel-osd", screen, f"{secs + 0.2:g}"])
+        self.showdisplay(text)
+        self.diag_next = now + secs
+
     def press(self, action, now):
         self.pressed_at = now
+        if self.diag is not None:             # any button ends DIAG; DIAG itself does nothing else
+            self.diag = None
+            if action == "diag":
+                self.showdisplay("Err" if self.err else str(self.current))
+                self.send(["script-message", "tvchannel-osd", "", "0"])
+                return
+        if action == "diag" and not self.standby:
+            self.digits = ""
+            self.restore_at = None
+            try:
+                self.diag = list(self.diaginfo())
+            except Exception as ex:
+                print(f"tvremote: diagnostics: {ex}", flush=True)
+                self.diag = []
+            self.showdiag(now)
+            return
         if action == "power":
             self.power(self.standby, now)
             return
@@ -310,6 +400,13 @@ class Tuner:
 
     def tick(self, now):
         """Called often: tunes a typed number after the pause; remembers the channel."""
+        if self.diag is not None:
+            if now >= self.diag_next:
+                self.showdiag(now)
+                if self.diag is None:
+                    self.pressed_at = None    # Err (if it applies) straight after
+            if self.diag is not None:
+                return
         if self.digits and now - self.digits_at >= DIGIT_WAIT:
             self.commit(now)
         if self.restore_at is not None and now >= self.restore_at and not self.digits:
@@ -615,7 +712,8 @@ def main(argv):
             print(f"tvremote: showing the channel on a {type(display).__name__} display", flush=True)
     except Exception as ex:
         print(f"tvremote: no 7-segment display ({conf.get('DISPLAY')}): {ex}", flush=True)
-    tuner = Tuner(channels, current, url, mpvsender(), savechannel, display, ChannelCheck(conf))
+    tuner = Tuner(channels, current, url, mpvsender(), savechannel, display, ChannelCheck(conf),
+                  lambda: diagpages(conf))
     presses = Presses(loadkeys())
     print(f"tvremote: channels {' '.join(map(str, channels))}; on {current}; "
           f"{len(presses.learned)} learned buttons", flush=True)
