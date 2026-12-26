@@ -3501,7 +3501,12 @@ def streamchannel(channel, dest=None, stop=None):
                '-re'] + _noburst() + (
                ['-f', 'concat', '-safe', '0', '-i', source] if source.endswith(".txt") else
                ['-ss', f"{seek:.3f}", '-i', source]) + [
-               '-map', '0', '-c', 'copy',
+               '-map', '0', '-c', 'copy'] + (
+               # a news run joins files: the sound is made into one unbroken
+               # track (gaps at the joins filled, overlaps dropped), so a player
+               # never sees its timestamps jump; the picture is still copied
+               ['-c:a', 'aac', '-b:a', '192k', '-af', 'aresample=async=1:min_hard_comp=0.01']
+               if source.endswith(".txt") else []) + [
                # insurance: repeat the decoder setup (SPS/PPS) at every keyframe
                # so a player tuning in mid-stream can start at the next one
                '-bsf:v', 'dump_extra=freq=keyframe',
@@ -3599,6 +3604,23 @@ def _keyat(path, t, start):
     return k if k is not None and abs(k - want) < 4 * FRAME else want
 
 
+def _keybefore(path, t):
+    """The last keyframe timestamp at or before t (a timestamp) in a file, or None."""
+    out = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-read_intervals',
+                          f"{max(0, t - 2):.3f}%{t + 0.1:.3f}", '-show_entries', 'packet=pts_time,flags', '-of',
+                          'csv=p=0', path], capture_output=True, text=True).stdout
+    keys = []
+    for line in out.splitlines():
+        f = line.strip().strip(",").split(",")
+        if len(f) > 1 and "K" in f[1]:
+            try:
+                keys.append(float(f[0]))
+            except ValueError:
+                pass
+    keys = [k for k in keys if k <= t + FRAME / 4]
+    return max(keys) if keys else None
+
+
 def _newsrun(channel, dayfile, offset, slots, stop, tag):
     """Set up one stream run through the coming news slots: a stand-in file per
     slot (that slot's commercials, copied out of the day file), a concat list
@@ -3666,9 +3688,17 @@ def _newsfill(channel, dayfile, st, plan, stop, tag):
         if have <= 0:
             continue
         lst, tmp = slotfile + ".txt", slotfile + ".fill.ts"
-        lines = [f"file '{item}'", f"outpoint {min(have, length) + _starttime(item):.6f}"]
-        if have < length - 0.5:                            # then the rest of the stand-in
-            lines += [f"file '{dayfile}'", f"inpoint {a + have:.6f}", f"outpoint {b:.6f}"]
+        upto = min(have, length)
+        rest = None
+        if have < length - 0.5:
+            # then the rest of the stand-in, from one of its keyframes (a copy
+            # can only start on one): the newscast is cut a fraction short to meet it
+            k = _keybefore(dayfile, a + have)
+            if k is not None and k > a:
+                upto, rest = k - a, k
+        lines = [f"file '{item}'", f"outpoint {upto + _starttime(item):.6f}"]
+        if rest is not None:
+            lines += [f"file '{dayfile}'", f"inpoint {rest:.6f}", f"outpoint {b:.6f}"]
         with open(lst, "w") as f:
             f.write("ffconcat version 1.0\n" + "\n".join(lines) + "\n")
         cmd = ['ffmpeg', '-hide_banner', '-nostdin', '-y', '-f', 'concat', '-safe', '0', '-i', lst, '-map', '0',
