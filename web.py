@@ -1053,10 +1053,13 @@ def page_library(r):
 def post_tools(r):
     tool = r.f("tool")
     argv = {"autogen": ["addcontent.py", "autogen"], "autocrop": ["addcontent.py", "autocrop"],
-            "fingerprint": ["addcontent.py", "fingerprint"], "loudness": ["addcontent.py", "loudness"]}.get(tool)
+            "fingerprint": ["addcontent.py", "fingerprint"], "loudness": ["addcontent.py", "loudness"],
+            "autocrop-music": ["addcontent.py", "autocrop", "--type", "musicvideo"],
+            "autocrop-music-all": ["addcontent.py", "autocrop", "--type", "musicvideo", "--force"]}.get(tool)
     if not argv:
         raise NotFound()
-    raise Redirect(f"/job/{startjob(tool, argv, backurl='/library')}")
+    title = {"autocrop-music": "Autocrop music videos", "autocrop-music-all": "Autocrop all music videos again"}
+    raise Redirect(f"/job/{startjob(title.get(tool, tool), argv, backurl='/fillers/musicvideo' if 'music' in tool else '/library')}")
 
 
 def page_shows(r):
@@ -1645,7 +1648,16 @@ channel first, so every one plays before any repeats. A video plays whole, or th
 
 def musicbulk(r):
     pick = (r.q("pick") or "") if r.q("folderpick") else ""
-    return f"""<h2>Add a folder of them</h2><div class="panel"><form method="post" action="/musicvideos/bulk" class="row">
+    nocrop, total = db("SELECT SUM(CASE WHEN cropw IS NULL OR cropw = 0 THEN 1 ELSE 0 END), COUNT(*) FROM content "
+                       "WHERE type = 'musicvideo'")[0]
+    nocrop, total = int(nocrop or 0), int(total or 0)
+    crop = (f"""<h2>Crop</h2><div class="panel"><form method="post" action="/tools" class="row">
+<button name="tool" value="autocrop-music"{'' if nocrop else ' disabled'}>Autocrop music videos without crop ({nocrop})</button>
+<button name="tool" value="autocrop-music-all"{confirm(f"Detect the crop again for all {total} music videos? Crops set by hand are replaced.")}>Redo autocrop for all</button>
+</form><p class="dim small">Finds the black borders of each music video and crops them; only music videos are
+touched. Any it isn't sure about are left as they are: set those on their own pages. Runs in the background.</p></div>"""
+            if total else "")
+    return crop + f"""<h2>Add a folder of them</h2><div class="panel"><form method="post" action="/musicvideos/bulk" class="row">
 <label>Folder on the server<input name="folder" class="l" value="{e(pick)}" required></label>
 <a class="btn" href="/browse?dirs=1&back={q('/fillers/musicvideo?folderpick=1')}&dir={q(pick)}">Browse…</a>
 <label>Categories<input name="category" class="s" list="fcats" placeholder="e.g. 80s, rock"></label>
