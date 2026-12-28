@@ -1517,6 +1517,8 @@ def page_fillers(r, kind):
     cat = r.q("category")
     rows = db("SELECT id, title, segments, category, sourcepath, cropw FROM content WHERE type = %s"
               " ORDER BY sourcepath, id", (kind,))
+    wides = ({cid: w for cid, w in db("SELECT id, wide FROM content WHERE type = 'musicvideo'")}
+             if kind == "musicvideo" else {})
     slots = ({cid: s for cid, s in db("SELECT id, timeslotlen FROM content WHERE type = 'infomercial'")}
              if kind == "infomercial" else {})
     if cat:
@@ -1538,6 +1540,7 @@ def page_fillers(r, kind):
               + (f'<td><input class="s catedit" list="fcats" data-id="{cid}" value="{e(c)}" placeholder="none"'
                  f' data-was="{e(c)}"><span class="saved dim small"></span></td>' if kind in ("commercial", "musicvideo")
                  else f'<td>{chip(c)}</td>')
+              + (f'<td>{wideedit(cid, wides.get(cid))}</td>' if kind == "musicvideo" else "")
               + f'<td>{notes(path, segs)}'
               f'{"" if cw else "<span class=tag>no crop</span>"}</td></tr>')
     if kind in ("op", "ed"):
@@ -1559,7 +1562,7 @@ def page_fillers(r, kind):
 <p class="dim">{len(rows)} clip{'s' if len(rows) != 1 else ''}, {A._mmss(total)} in total.
 {'<a href="/splitcoms">Split a compilation into commercials…</a>' if kind == 'commercial' else ''}</p>
 {'<p class="dim small">Give a clip to a show on the show&#39;s page; an episode or movie can use another one (or none) on its own page. Set the segments to the part of the file to play, e.g. the opening of episode 1.</p>' if kind in ('op', 'ed') else ''}
-<div class="panel"><table><tr><th></th><th class="num">id</th><th>title / file</th><th class="num">length</th><th>category</th><th>notes</th>{'<th>used by</th>' if kind in ('op', 'ed') else ''}</tr>
+<div class="panel"><table><tr><th></th><th class="num">id</th><th>title / file</th><th class="num">length</th><th>category</th>{'<th>wider than 4:3</th>' if kind == 'musicvideo' else ''}<th>notes</th>{'<th>used by</th>' if kind in ('op', 'ed') else ''}</tr>
 {t or '<tr><td colspan=6 class=dim>none</td></tr>'}</table></div>
 {adcatpanel() if kind == 'commercial' else ''}{seasonpanel() if kind == 'commercial' else ''}
 <h2>Add one</h2><div class="panel"><form method="post" action="/fillers/{kind}/add" class="row">
@@ -1570,8 +1573,8 @@ def page_fillers(r, kind):
 {'<label>Category<input name="category" class="s" list="fcats"></label>' if kind in ('commercial', 'musicvideo') else ''}
 {'<label>Slot (minutes)<input name="slot" class="xs" placeholder="auto"></label><label>Description<input name="description" class="l"></label>' if kind == 'infomercial' else ''}
 <button class="go">Add</button></form>
-{'<p class="dim small">The slot defaults to its length rounded up to the next half hour. Plan blocks with the category <b>infomercials</b> schedule them, like movies: each one once before any repeat. An infomercial plays straight through: no breaks inside it, only the usual one at the end of its slot.</p>' if kind == 'infomercial' else ''}{MUSICHELP if kind == 'musicvideo' else ''}</div>{infobulk(r) if kind == 'infomercial' else ''}{musicbulk(r) if kind == 'musicvideo' else ''}{datalist("fcats", cats)}
-{CATEDIT_JS.replace("/fillers/commercial/category", f"/fillers/{kind}/category") if kind in ('commercial', 'musicvideo') else ''}{FLOATPLAYER}"""
+{'<p class="dim small">The slot defaults to its length rounded up to the next half hour. Plan blocks with the category <b>infomercials</b> schedule them, like movies: each one once before any repeat. An infomercial plays straight through: no breaks inside it, only the usual one at the end of its slot.</p>' if kind == 'infomercial' else ''}{MUSICHELP if kind == 'musicvideo' else ''}</div>{infobulk(r) if kind == 'infomercial' else ''}{musicwide(r, cat, len(rows)) if kind == 'musicvideo' and rows else ''}{musicbulk(r) if kind == 'musicvideo' else ''}{datalist("fcats", cats)}
+{CATEDIT_JS.replace("/fillers/commercial/category", f"/fillers/{kind}/category") if kind in ('commercial', 'musicvideo') else ''}{WIDEEDIT_JS if kind == 'musicvideo' else ''}{FLOATPLAYER}"""
     return layout(KINDS[kind], body, "library", r.msg)
 
 
@@ -1644,6 +1647,67 @@ MUSICHELP = """<p class="dim small">Plan blocks with the category <b>music</b> p
 category 80s), packed into half hours: videos back to back, then the commercial break at the end of each half hour.
 Each half hour's videos are picked when its day file is built: the ones that have gone longest without airing on the
 channel first, so every one plays before any repeats. A video plays whole, or the segments set on its page.</p>"""
+
+
+def wideedit(cid, current):
+    """A music video's 'wider than 4:3' picker for its row in the list."""
+    opts = [("", f"default ({L.WIDE_DEFAULT})")] + [(k, k if k != "centercut" else "centre cut") for k in L.WIDE_MODES]
+    return (f'<select class="wideedit small" data-id="{cid}" data-was="{e(current or "")}" title="If the picture is wider '
+            f'than 4:3 (e.g. 16:9)">' + "".join(f'<option value="{k}"{" selected" if (current or "") == k else ""}>'
+                                                f'{e(v)}</option>' for k, v in opts)
+            + '</select><span class="saved dim small"></span>')
+
+
+WIDEEDIT_JS = """<script>
+document.querySelectorAll('select.wideedit').forEach(function (sel) {
+  var note = sel.nextElementSibling;
+  sel.addEventListener('change', function () {
+    note.textContent = ' saving…';
+    fetch('/fillers/musicvideo/wide', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+      body: 'id=' + encodeURIComponent(sel.dataset.id) + '&wide=' + encodeURIComponent(sel.value)})
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (!d.ok) { note.textContent = ' ' + (d.error || 'not saved'); note.className = 'saved bad small'; sel.value = sel.dataset.was; return; }
+        sel.dataset.was = sel.value; note.textContent = ' ✓'; note.className = 'saved dim small';
+        setTimeout(function () { if (note.textContent === ' ✓') note.textContent = ''; }, 2500);
+      })
+      .catch(function () { note.textContent = ' not saved (connection)'; note.className = 'saved bad small'; sel.value = sel.dataset.was; });
+  });
+});
+</script>"""
+
+
+def musicwide(r, cat, n):
+    """Set 'wider than 4:3' for every music video on the page (all, or the category shown)."""
+    which = f"the {n} music video{'s' if n != 1 else ''} in {cat}" if cat else f"all {n} music videos"
+    opts = "".join(f'<option value="{k}">{e(v)}</option>' for k, v in L.WIDE_MODES.items())
+    return f"""<h2>Wider than 4:3</h2><div class="panel"><form method="post" action="/fillers/musicvideo/widebulk" class="row">
+<input type="hidden" name="category" value="{e(cat or '')}">
+<label>Set {e(which)} to <select name="wide">{opts}<option value="default">the default ({L.WIDE_DEFAULT})</option></select></label>
+<button{confirm(f"Set how {which} are fitted when wider than 4:3? Their own settings are replaced.")}>Set</button></form>
+<p class="dim small">How a picture wider than 4:3 (e.g. 16:9) is fitted to the screen. Pick a category above first to
+set just those; each video can still be changed in its row or on its page. A video that's 4:3 (or cropped to 4:3)
+isn't affected. It takes effect from the next day file built.</p></div>"""
+
+
+def post_musicwide(r):
+    try:
+        cid = int(r.f("id"))
+    except ValueError:
+        raise JSONReply({"ok": False, "error": "which music video?"})
+    w = r.f("wide")
+    if w and w not in L.WIDE_MODES:
+        raise JSONReply({"ok": False, "error": f"no such setting: {w}"})
+    if not db("SELECT id FROM content WHERE id = %s AND type = 'musicvideo'", (cid,)):
+        raise JSONReply({"ok": False, "error": f"no music video #{cid}"})
+    L.dbexec("UPDATE content SET wide = %s WHERE id = %s", (w or None, cid))
+    raise JSONReply({"ok": True, "wide": w})
+
+
+def post_musicwidebulk(r):
+    cat = r.f("category").strip()
+    ok, out, _ = call(A.setwidemany, r.f("wide"), "musicvideo", cat or None)
+    back("/fillers/musicvideo" + (f"?category={q(cat)}" if cat else ""), ok, out.strip().splitlines()[-1] if out.strip() else "")
 
 
 def musicbulk(r):
@@ -3793,6 +3857,7 @@ ROUTES = [
     ("GET", r"/show/(\d+)", page_show), ("POST", r"/show/(\d+)/(edit|autogen|autocrop|episodes|addep|removeeps|remove)", post_show),
     ("GET", r"/movies", page_movies), ("POST", r"/movies/add", post_movie_add),
     ("GET", r"/fillers/(\w+)", page_fillers), ("POST", r"/fillers/(\w+)/add", post_filler_add),
+    ("POST", r"/fillers/musicvideo/wide", post_musicwide), ("POST", r"/fillers/musicvideo/widebulk", post_musicwidebulk),
     ("POST", r"/fillers/(\w+)/category", post_filler_category),
     ("POST", r"/fillers/commercial/seasons", post_seasons),
     ("POST", r"/infomercials/bulk", post_infobulk), ("POST", r"/musicvideos/bulk", post_musicbulk),

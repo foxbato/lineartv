@@ -23,7 +23,7 @@ from guessit import guessit
 
 from lineartv import (dbquery, dbexec, getmaxid, gettime, get_files_pathlib, getlen, tstofloat, hascat,
                       catset, catlist, adtags, dashvalues, audiopref, describeaudio,
-                      setadwindow, tidyweeks, showcomposite)
+                      setadwindow, tidyweeks, showcomposite, WIDE_MODES, WIDE_DEFAULT)
 import adsplit
 
 
@@ -354,6 +354,39 @@ def addmusicvideos(paths, recursive=False, dryrun=False, check=False, category=N
     if dryrun and check and tocheck:
         checkfiles(tocheck)
     return added
+
+
+def setwidemany(mode, ctype=None, category=None, ids=None, dryrun=False):
+    """How pictures wider than 4:3 are fitted, for many items at once: mode
+    letterbox / centercut / squeeze, or 'default' (back to the default, or
+    for episodes their show's). Picks items by type, category and/or ids.
+    Returns how many were set."""
+    mode = (mode or "").strip().lower().replace("-", "").replace(" ", "")
+    mode = {"centrecut": "centercut", "center": "centercut", "centre": "centercut", "none": "default"}.get(mode, mode)
+    if mode != "default" and mode not in WIDE_MODES:
+        raise SystemExit(f"wide: {mode!r}? use one of {', '.join(WIDE_MODES)} or default")
+    if not (ctype or category or ids):
+        raise SystemExit("wide: say which items (--type, --category and/or --id)")
+    where, params = [], []
+    if ctype:
+        where.append("type = %s")
+        params.append(ctype)
+    if ids:
+        where.append("id IN (" + ", ".join(["%s"] * len(ids)) + ")")
+        params += [int(i) for i in ids]
+    rows = dbquery("SELECT id, category FROM content WHERE " + " AND ".join(where), tuple(params)) if where else \
+        dbquery("SELECT id, category FROM content")
+    chosen = [cid for cid, cats in rows if not category or hascat(cats, category)]
+    what = f"{len(chosen)} item{'s' if len(chosen) != 1 else ''}"
+    if dryrun:
+        print(f"would set {what} to {mode}")
+        return len(chosen)
+    for i in range(0, len(chosen), 500):
+        chunk = chosen[i:i + 500]
+        dbexec("UPDATE content SET wide = %s WHERE id IN (" + ", ".join(["%s"] * len(chunk)) + ")",
+               (None if mode == "default" else mode, *chunk))
+    print(f"set {what}: wider than 4:3 -> {mode if mode != 'default' else 'the default (' + WIDE_DEFAULT + ')'}")
+    return len(chosen)
 
 
 def addinfomercial(title, sourcepath, slot=None, segments=None, description=""):
@@ -1956,10 +1989,14 @@ def main(argv):
     p.add_argument("--ed-place", choices=ED_PLACES_CLI,
                    help="after = last part, ED, final break (default); final = last part, final break, ED")
 
-    p = sub.add_parser("wide", help="how a show's or item's picture wider than 4:3 (e.g. 16:9) is fitted")
-    g = p.add_mutually_exclusive_group(required=True)
+    p = sub.add_parser("wide", help="how a show's or items' picture wider than 4:3 (e.g. 16:9) is fitted")
+    g = p.add_mutually_exclusive_group()
     g.add_argument("--show", type=int, metavar="ID")
     g.add_argument("--id", type=int, metavar="CONTENTID", help="one episode, movie or clip (overrides its show)")
+    p.add_argument("--type", choices=["show", "movie", "commercial", "bumper", "testcard", "op", "ed", "infomercial",
+                                       "musicvideo"], help="every item of this kind (e.g. --type musicvideo)")
+    p.add_argument("--category", help="with --type: only those in this category (e.g. --category 80s)")
+    p.add_argument("--dry-run", action="store_true", help="with --type: say how many it would set")
     p.add_argument("mode", choices=["letterbox", "centercut", "squeeze", "default"],
                    help="letterbox = bars above and below; centercut = crop the sides; squeeze = fill (looks narrow); "
                         "default = the show's (episodes) or letterbox")
@@ -2159,7 +2196,14 @@ def main(argv):
     elif a.cmd == "themes":
         setthemes(a)
     elif a.cmd == "wide":
-        setwide(a.show, a.id, a.mode)
+        if a.type or a.category:
+            if a.show is not None:
+                raise SystemExit("wide: --show works on its own (not with --type or --category)")
+            setwidemany(a.mode, a.type, a.category, [a.id] if a.id is not None else None, a.dry_run)
+        elif a.show is not None or a.id is not None:
+            setwide(a.show, a.id, a.mode)
+        else:
+            raise SystemExit("wide: say which: --show ID, --id CONTENTID, or --type KIND [--category NAME]")
     elif a.cmd == "autogen":
         if a.id is not None and (a.show is not None or a.redo):
             raise SystemExit("--id works on its own (not with --show or --redo)")
