@@ -171,6 +171,13 @@ SQLITE_TABLES["adwindows"] = ("CREATE TABLE adwindows (category TEXT COLLATE NOC
                               "weeks TEXT NOT NULL)")
 
 
+# music videos: a plan block's commercial time per half hour (seconds; NULL =
+# the channel's usual), and which videos aired when (see playout.musichalfhour)
+SQLITE_COLUMNS["plan"].append(("adtime", "INTEGER"))
+SQLITE_TABLES["musicplays"] = ("CREATE TABLE musicplays (channel INTEGER NOT NULL, contentid INTEGER NOT NULL, "
+                               "airdate TEXT NOT NULL, start INTEGER NOT NULL)")
+
+
 def sqliteupgrade(conn):
     """Add any table or column this version of the suite needs. Returns what it added."""
     added = []

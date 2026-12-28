@@ -7,6 +7,7 @@ Run your own retro cable TV channels from a video library: shows, movies, commer
 - **Scheduling.** Channels follow a weekly plan of blocks ("weekdays 06:00–09:00 kids", "Saturday 20:00 prime"). The scheduler fills the blocks with shows, gives each show the next episode, keeps multi-part stories in order, and spreads repeats out; a channel can also keep each show to one airing a day while other shows can fill the slot. Seasons change the plan through the year. Shows can have an opening and closing (OP/ED), and a block can have its own OP, run at the start of the block in front of its first show. A block can also end with a news slot (90 seconds, say): at air time the newest newscast from the channel's news folder (written by a bot, say) plays there, prepared for the channel as soon as it appears; with nothing new enough, the slot's commercials play.
 - **Breaks and commercials.** Breaks are found automatically from the black frames in each episode (autogen), with adjustable sensitivity and, per show, how far in the first break may come (for long cold opens). Commercials are picked by ad category: cartoons get toy ads, and a block can exclude categories ("no beer during kids' shows"). A compilation of old commercials can be split into single ads.
 - **Picture.** Borders and frame graphics around the picture are cropped automatically. Full-frame 16:9 parts, such as an uploader's intro, can be cut. Pictures wider than 4:3 are letterboxed, centre-cut or squeezed. A channel logo ("bug") can be shown.
+- **Music video channels.** Music videos (added from a folder, titled *Artist - Title* from their tags or file names, with categories such as `80s` or `rock`) play in plan blocks with the category `music` (or `music:80s`, only those in 80s). Each half hour is videos back to back with the commercial break at its end; the commercial time is the channel's usual (what its shows' slots leave after the programme) unless the block sets its own. Each day file picks its videos fresh: the ones that have gone longest without airing on the channel first, so every video plays before any repeats, and the guide lists each half hour's videos once its day is built.
 - **Playlist channels.** A channel can simply play a list of clips over and over, in order or shuffled, with no time slots or commercials: library items, whole shows, or every video in a folder (new files join by themselves). The whole list is built once into one loop file that plays round and round, straight through midnight, and the guide lists every clip. Nothing is built again until the list changes; then only the clips it hasn't got are encoded.
 - **Scrambled channels.** A channel can be scrambled like an old premium cable channel seen without its box: the picture tears into rolling diagonal bands with a bright blanking bar, colour mostly gone and flashing back at wrong hues, and the sound is a muffled murmur under a sync buzz.
 - **Composite-friendly picture.** An optional composite filter (light or strong), per channel or per show, softens the picture very slightly for CRTs fed by composite or RF: less dot crawl on sharp cartoon outlines and less interlace flicker on thin lines.
@@ -21,7 +22,7 @@ Run your own retro cable TV channels from a video library: shows, movies, commer
 | File | What it is |
 |---|---|
 | `lineartv.py` | Shared code: database (SQLite or MariaDB), settings, helpers |
-| `addcontent.py` | Adding to the library: shows, episodes, movies, commercials, bumpers, test card, infomercials; autocrop, break finding, loudness |
+| `addcontent.py` | Adding to the library: shows, episodes, movies, commercials, bumpers, test card, infomercials, music videos; autocrop, break finding, loudness |
 | `schedule.py` | The plan, seasons and schedule generation |
 | `playlist.py` | Playlist channels: the list, and the timeline its clips run on |
 | `channels.py` | Channels: name, call sign, logo, audio language, loudness, composite filter, scrambling, playlists |
@@ -104,3 +105,15 @@ python3 playout.py check --samples 5 --secs 30 episode.mkv # more and longer sam
 ```
 
 For each file it shows the video and audio tracks and what playout will do with them (inverse telecine, deinterlace or neither; GPU or CPU decoding; which audio track airs). Then it cuts a few short samples with the build's own code and checks that each cut works, that the picture changes as often on air as in the source (no lost frames), that the source has no holes, and that the sound isn't silent. Each file gets OK, WARNING or FAIL; the command exits with 1 if any file failed.
+
+## A music video channel
+
+```
+python3 addcontent.py musicvideos "/tank/media/music videos/80s" --category 80s --dry-run   # see the titles it finds
+python3 addcontent.py musicvideos "/tank/media/music videos/80s" --category 80s
+python3 schedule.py plan add 40 daily 06:00-24:00 music:80s                 # commercials: the channel's usual
+python3 schedule.py plan add 40 daily 00:00-06:00 music --ad-time 4         # or 4 minutes per half hour
+python3 schedule.py generate 40 1 53
+```
+
+The same is on the web interface: Library → music videos (with "Add a folder of them"), and the channel's plan page.

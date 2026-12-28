@@ -35,7 +35,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from pymediainfo import MediaInfo
 
-from lineartv import (dbquery, dbexec, LOUD_TARGET, loudtarget, compositelevel, showcomposite, scramblestyle, newsmaxage, MEDIA_ROOT, FRAME, DAYNAMES, chanstr, dayschedule, enabledchannels,
+from lineartv import (dbquery, dbexec, hascat, LOUD_TARGET, loudtarget, compositelevel, showcomposite, scramblestyle, newsmaxage, MEDIA_ROOT, FRAME, DAYNAMES, chanstr, dayschedule, enabledchannels,
                       tstofloat, getlen, gettablelen, gettime, getchannel, logogeometry, catset, adtags,
                       WIDE_DEFAULT, videogeometry, widemode, widefilters, langcode, adwindows, inwindow)
 
@@ -349,7 +349,7 @@ def insertrem(totalsum, bumpid, segtable):
     segtable.append(['bumper', bumpid, '0.000-' + str(remainder)])
 
 
-def insertcom(segtable, tags=None, tally=None, slotid=None, reserve=0):
+def insertcom(segtable, tags=None, tally=None, slotid=None, reserve=0, slotlen=None):
     """Fill the gap between the show and its time slot with commercials.
 
     There is one break after each show segment; commercials go into the
@@ -360,10 +360,12 @@ def insertcom(segtable, tags=None, tally=None, slotid=None, reserve=0):
     "join" (an OP or ED running straight into the next part). slotid: the
     content id whose slot length to fill (default: the first part's).
     reserve: seconds at the end of the slot left for something else (a news slot).
+    slotlen: the slot's length, when it isn't a content item's (a music half hour).
     segtable is changed in place and also returned.
     """
-    showid = slotid if slotid is not None else segtable[0][1]
-    remainsum = round(gettimeslotlen(showid) - reserve - gettablelen(segtable), 3)
+    if slotlen is None:
+        slotlen = gettimeslotlen(slotid if slotid is not None else segtable[0][1])
+    remainsum = round(slotlen - reserve - gettablelen(segtable), 3)
     commercials = [(c[0], c[1], getlen(c[1]), c[2] if len(c) > 2 else None) for c in getcoms() if c[1]]
     picker = AdPicker(*adpool(commercials, tags or (set(), set())))
     breaks = [[] for _ in segtable]
@@ -1426,7 +1428,7 @@ def pruneclipcache(cachedir, days=CLIPCACHE_DAYS, keep=None):
 # builds hard-link it instead of encoding it again. Clips with the channel
 # logo aren't kept (it's placed per airing). Unused for SHARED_CACHE_DAYS,
 # a clip is deleted.
-SHARED_TYPES = ("commercial", "bumper", "testcard", "op", "ed", "black")
+SHARED_TYPES = ("commercial", "bumper", "testcard", "op", "ed", "black", "music")
 SHARED_CACHE_DAYS = 14
 _SHARED = {"hits": 0, "made": 0}
 
@@ -2589,11 +2591,16 @@ def picklogo(segtable, secs, rnd):
     return {k: round((edge + room) / FRAME) * FRAME}
 
 
+_ROWINFO = {}          # this build's schedule rows by start: {"id", "length"} (music slots have no content)
+
+
 def getdayschedule(channel, date):
     """What airs on a date, in time order: (start seconds, type, contentid,
     title, plan block category)."""
     items = []
+    _ROWINFO.clear()
     for r in dayschedule(channel, date):
+        _ROWINFO[r["start"]] = {"id": r.get("id"), "length": r.get("length")}
         title = r["showtitle"] if not r["episodetitle"] else f"{r['showtitle']} - {r['episodetitle']}"
         items.append((r["start"], r["type"], r["contentid"], title, r.get("category")))
     return items
@@ -2743,6 +2750,7 @@ def _buildday1(channel, date):
     # ends the block leaves them out of its commercials; the slot itself is
     # built as commercials (played when there's no newscast) and listed in
     # DAY.news.json for the streamer, which plays the newest newscast there.
+    musicstart(channel, date)
     news, reserve = newsslots_for(blocks, day, seasonname, items)
     items = sorted(items + [(t, "news", None, f"news ({n}s)", None) for t, n in news], key=lambda x: x[0])
     nonews = set()                                     # slots dropped: the show before had no room
@@ -2765,6 +2773,54 @@ def _buildday1(channel, date):
             fillto(start + length, f"{i:03d}n", "the end of the news slot")
             print(f"buildday: {start // 3600:02d}:{(start % 3600) // 60:02d}:{start % 60:02d} news slot, {length}s "
                   f"(the newest newscast plays here; these commercials if there's none)")
+            continue
+        if stype == "music":
+            info = _ROWINFO.get(start) or {}
+            slotlen = int(info.get("length") or 1800)
+            block = blockat(blocks, day, seasonname, start)
+            try:
+                import schedule as _sched
+                only = _sched.musiccat(slotcat or (block or {}).get("category"))
+            except Exception:
+                only = None
+            only = only or None
+            if block and block.get("adtime") is not None:
+                adtime, adwhy = int(block["adtime"]), "the block's"
+            else:
+                adtime = usualadtime(channel)
+                adwhy = (f"the channel's usual, from {_MUSIC['usualfrom']} programmes" if _MUSIC.get("usualfrom")
+                         else "the default")
+            adtime = adtime * slotlen / 1800
+            room = reserve.get(start, 0)
+            segtable, picked = musichalfhour(channel, date, start, slotlen - adtime - room, only)
+            if not segtable:
+                print(f"buildday: WARNING: {title}: no music videos{f' in category {only!r}' if only else ''} "
+                      f"to play; the slot airs filler")
+                continue
+            themed = ""
+            if block and block.get("opid") and block["start"] == start:
+                try:
+                    themed = addblockop(segtable, block["opid"], slotlen - room, title)
+                except Exception as e:
+                    print(f"buildday: ERROR: the block's OP before {title}: {e}")
+            tally = {}
+            tags = blockadcats(blocks, day, seasonname, start)
+            try:
+                insertcom(segtable, tags, tally, reserve=room, slotlen=slotlen)
+            except (TypeError, IndexError) as e:
+                print(f"buildday: no commercial break for {title}: {e}")
+            logos = {}
+            if logo:
+                spot = picklogo([["show"] + sg[1:] if sg[0] == "music" else sg for sg in segtable], logo["secs"],
+                                random.Random(f"{channel}/{date}/{start}"))
+                logos = {k: dict(logo, at=at) for k, at in spot.items()}
+            made = mkclips(channel, day, f"{i:03d}c", segtable, reuse, logos)
+            pos += madelen(made)
+            musicaired(channel, date, start, picked, info.get("id"))
+            vlen = sum(v[3] for v in musicpool(only) if v[0] in {c for c, _ in picked})
+            print(f"buildday: {start // 3600:02d}:{(start % 3600) // 60:02d} {title}{themed}: {len(picked)} videos "
+                  f"({fmtsecs(vlen)}; commercials {fmtsecs(adtime)}, {adwhy})"
+                  + (f"; {tally['ads']} ads from {describetags(tags)}" if tally.get("ads") else ""))
             continue
         if contentid is None:
             print(f"buildday: WARNING: {title} has no contentid, skipped")
@@ -2835,6 +2891,143 @@ def _buildday1(channel, date):
     return ok
 
 
+# ---------------------------------------------------------------------------
+# Music videos: a 'music' plan block is scheduled as half-hour slots
+# (schedule.schedmusic); each build fills each slot with videos, then the
+# commercials at the end
+# ---------------------------------------------------------------------------
+MUSIC_ADS_DEFAULT = 480      # commercial seconds per half hour when the channel has no shows to go by
+MUSIC_SLACK = 20             # seconds a half hour's videos may run past their share (out of the commercials)
+MUSICPLAYS_DAYS = 400        # airings older than this are forgotten
+_MUSIC = {}                  # per build: pools, last airings, the usual commercial time
+
+
+def usualadtime(channel):
+    """The commercial time (seconds per half hour) the channel's shows and
+    movies usually get: the median over the episodes and movies in its
+    schedule of what their slot leaves after the programme. MUSIC_ADS_DEFAULT
+    if it has none."""
+    if "usual" in _MUSIC:
+        return _MUSIC["usual"]
+    ids = [r[0] for r in dbquery("SELECT DISTINCT contentid FROM schedule WHERE channel = %s AND contentid IS NOT NULL "
+                                 "AND type IN ('show', 'movie')", (int(channel),))]
+    per = []
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        for slot, segs in dbquery("SELECT timeslotlen, segments FROM content WHERE id IN ("
+                                  + ", ".join(["%s"] * len(chunk)) + ")", tuple(chunk)):
+            segs = (segs or "").strip()
+            if not slot or not segs or segs.lower() == "autogen":
+                continue
+            try:
+                prog = sum(getlen(part.strip()) for part in segs.split(";") if part.strip())
+            except (ValueError, IndexError):
+                continue
+            if 0 < prog <= slot:
+                per.append((slot - prog) * 1800 / slot)
+    if per:
+        per.sort()
+        mid = per[len(per) // 2] if len(per) % 2 else (per[len(per) // 2 - 1] + per[len(per) // 2]) / 2
+        _MUSIC["usual"] = int(round(mid / 15) * 15)
+        _MUSIC["usualfrom"] = len(per)
+    else:
+        _MUSIC["usual"], _MUSIC["usualfrom"] = MUSIC_ADS_DEFAULT, 0
+    return _MUSIC["usual"]
+
+
+def musicpool(only):
+    """The music videos a block can play: [(id, title, segments, length)],
+    those in category `only` if given; files that are missing are left out."""
+    key = ("pool", only)
+    if key not in _MUSIC:
+        rows = [r for r in dbquery("SELECT id, segments, category, sourcepath, title FROM content "
+                                   "WHERE type = 'musicvideo' ORDER BY id") if not only or hascat(r[2], only)]
+        titles = {r[0]: r[4] for r in rows}
+        pool = []
+        for cid, segs, _ in present([r[:4] for r in rows], "music video"):
+            segs = (segs or "").strip()
+            try:
+                parts = [p.strip() for p in segs.split(";") if p.strip()] if segs.lower() != "autogen" else []
+                length = sum(getlen(p) for p in parts)
+            except (ValueError, IndexError):
+                parts, length = [], 0
+            if not parts or length <= 0:
+                print(f"buildday: WARNING: music video #{cid} has no segments to play; not used")
+                continue
+            pool.append((cid, titles[cid] or f"#{cid}", parts, length))
+        _MUSIC[key] = pool
+    return _MUSIC[key]
+
+
+def _artist(title):
+    return (title or "").split(" - ")[0].strip().lower()
+
+
+def musichalfhour(channel, date, start, room, only):
+    """The music videos for one slot: up to `room` seconds of them (plus
+    MUSIC_SLACK), the ones that have gone longest without airing on this
+    channel first (never-aired ones first, at random), so every one airs
+    before any repeats; never the same artist twice in a row if another fits.
+    Returns (segtable rows, [(id, title)]): the videos run straight into each
+    other, so the only break is after the last."""
+    pool = musicpool(only)
+    if not pool:
+        return [], []
+    last = _MUSIC.setdefault("last", {})
+    rnd = random.Random(f"music/{channel}/{date}/{start}")
+    order = sorted(pool, key=lambda v: (last.get(v[0], ("", -1)), rnd.random()))
+    picked, total, prev = [], 0.0, _MUSIC.get("prevartist")
+    for strict in (True, False):
+        for v in order:
+            if v in picked or total + v[3] > room + MUSIC_SLACK:
+                continue
+            if strict and _artist(v[1]) == prev and len(pool) > 1:
+                continue
+            picked.append(v)
+            total += v[3]
+            prev = _artist(v[1])
+        if total >= room * 0.8 or not picked and not strict:
+            break
+    for v in picked:
+        last[v[0]] = (date.isoformat(), start)
+    _MUSIC["prevartist"] = prev
+    rows = [["music", v[0], part, "join"] for v in picked for part in v[2]]
+    if rows:
+        rows[-1] = rows[-1][:3]          # the break comes after the last video
+    return rows, [(v[0], v[1]) for v in picked]
+
+
+def musicstart(channel, date):
+    """At the start of a build: forget this day's earlier picks (a rebuild picks
+    again, the same way) and very old airings, and read when each video last aired."""
+    _MUSIC.clear()
+    if _PLAN["active"]:
+        rows = dbquery("SELECT contentid, airdate, start FROM musicplays WHERE channel = %s AND airdate <> %s",
+                       (int(channel), date.isoformat()))
+    else:
+        dbexec("DELETE FROM musicplays WHERE channel = %s AND (airdate = %s OR airdate < %s)",
+               (int(channel), date.isoformat(), (date - timedelta(days=MUSICPLAYS_DAYS)).isoformat()))
+        rows = dbquery("SELECT contentid, airdate, start FROM musicplays WHERE channel = %s", (int(channel),))
+    last = {}
+    for cid, airdate, start in rows:
+        k = (str(airdate)[:10], int(start))
+        if k > last.get(cid, ("", -1)):
+            last[cid] = k
+    _MUSIC["last"] = last
+
+
+def musicaired(channel, date, start, picked, rowid):
+    """Note a slot's videos: when each aired (for the next picks), and their
+    titles in the schedule row's description (the guide lists them)."""
+    if _PLAN["active"] or not picked:
+        return
+    for cid, _ in picked:
+        dbexec("INSERT INTO musicplays (channel, contentid, airdate, start) VALUES (%s, %s, %s, %s)",
+               (int(channel), int(cid), date.isoformat(), int(start)))
+    if rowid is not None:
+        dbexec("UPDATE schedule SET episodedes = %s WHERE id = %s", ("; ".join(t for _, t in picked), rowid))
+
+
 NEWS_FILE_EXTS = (".mp4", ".mkv", ".mov", ".ts", ".m4v", ".avi", ".mpg", ".webm")
 
 
@@ -2855,7 +3048,8 @@ def newsslots_for(blocks, day, seasonname, items):
         clash = None
         for start, stype, contentid, title, _ in items:
             try:
-                end = start + int(gettimeslotlen(contentid)) if contentid else start
+                end = start + int(gettimeslotlen(contentid) if contentid else
+                                  (_ROWINFO.get(start) or {}).get("length") or 0)
             except Exception:
                 end = start
             if end == b["end"] and start < t:

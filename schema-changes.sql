@@ -165,3 +165,16 @@ CREATE TABLE IF NOT EXISTS adwindows (
   category VARCHAR(64) NOT NULL PRIMARY KEY,   -- lower case
   weeks VARCHAR(64) NOT NULL                   -- e.g. 48-53, 50-2, 1,14-16
 );
+
+-- music videos (content type 'musicvideo'): plan blocks with category music or music:NAME pack
+-- them into half hours. A block's commercial time per half hour in seconds (NULL = the channel's usual)
+ALTER TABLE plan ADD COLUMN IF NOT EXISTS adtime SMALLINT NULL;
+-- which music videos aired when, so each one airs before any repeats (written by the day builds)
+CREATE TABLE IF NOT EXISTS musicplays (
+  channel INT NOT NULL,
+  contentid INT NOT NULL,
+  airdate DATE NOT NULL,
+  start INT NOT NULL,                          -- seconds after midnight
+  KEY (channel, contentid),
+  KEY (channel, airdate)
+);

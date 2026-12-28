@@ -562,6 +562,43 @@ def moviecat(category):
     return False
 
 
+def musiccat(category):
+    """For a music video block: None for plain 'music' (any music video), '80s'
+    for 'music:80s' (only those in category 80s). False if it isn't one."""
+    c = (category or "").strip().lower()
+    if c in ("music", "musicvideos", "music videos"):
+        return None
+    if c.startswith("music:") and c[6:].strip():
+        return c[6:].strip()
+    return False
+
+
+MUSIC_SLOT = 1800      # a music block is aired as half hours: videos, then a commercial break
+MUSIC_TITLE = "Music Videos"
+
+
+def schedmusic(channel, weeks, days, blockstart, blockend, category):
+    """Fill a block with half-hour music video slots (the last one shorter if
+    the block doesn't end on a half hour). Which videos play in each is chosen
+    when its day file is built (playout.musichalfhour), so videos added later
+    join in."""
+    only = musiccat(category)
+    vids = [r for r in dbquery("SELECT category FROM content WHERE type = 'musicvideo' AND timeslotlen > 0")
+            if not only or hascat(r[0], only)]
+    if not vids:
+        print(f"generate: no music videos{f' in category {only!r}' if only else ''} yet; the {category!r} block "
+              f"on {','.join(days)} is scheduled anyway and airs filler until there are some")
+    label = f"{only[:1].upper()}{only[1:]} {MUSIC_TITLE}" if only else MUSIC_TITLE     # '80s Music Videos'
+    for week in weeks:
+        for day in days:
+            ptr = blockstart
+            while blockend - ptr >= 60:
+                length = min(MUSIC_SLOT, blockend - ptr)
+                addsched(channel, week, ptr, {"type": "music", "showtitle": label, "length": length},
+                         category, day=day)
+                ptr += length
+
+
 INFOMERCIALS = "infomercials"      # the plan category that schedules infomercials
 
 
@@ -641,7 +678,7 @@ def mkschedule(channel, weeks, keep=()):
 
 def _mkschedule(channel, weeks):
     channel = int(channel)
-    weeks = [int(w) for w in weeks]
+    weeks = sorted({int(w) for w in weeks})     # each once (a week given twice would be filled twice)
     blocks = planrows(channel)
     if not blocks:
         print(f"generate: channel {channel} has no plan (see: schedule.py plan --help); nothing changed")
@@ -674,6 +711,8 @@ def _mkschedule(channel, weeks):
                 continue
         if isinfoblock(b["category"]):
             schedmovies(channel, bweeks, b["days"], b["start"], b["end"], b["category"], "infomercial")
+        elif musiccat(b["category"]) is not False:
+            schedmusic(channel, bweeks, b["days"], b["start"], b["end"], b["category"])
         elif moviecat(b["category"]) is not False:
             schedmovies(channel, bweeks, b["days"], b["start"], b["end"], b["category"])
         else:
@@ -771,12 +810,32 @@ def parsetimes(text):
 
 
 def planrows(channel):
-    rows = dbquery("SELECT id, days, starttime, endtime, category, season, adcats, opid, news FROM plan "
+    rows = dbquery("SELECT id, days, starttime, endtime, category, season, adcats, opid, news, adtime FROM plan "
                    "WHERE channel = %s ORDER BY starttime, id", (int(channel),))
     return [{"id": r[0], "days": r[1].split(","), "start": int(r[2]), "end": int(r[3]),
              "category": r[4], "season": r[5] or None, "adcats": r[6] or "", "opid": r[7] or None,
-             "news": r[8] or None}
+             "news": r[8] or None, "adtime": r[9] if r[9] is not None else None}
             for r in rows]
+
+
+def blockadtime(value):
+    """A music block's commercial time per half hour from what was typed:
+    minutes ('4', '3.5', '4:30') or None for the channel's usual ('', 'usual').
+    Returns seconds. SystemExit if it isn't."""
+    v = str(value).strip().lower() if value is not None else ""
+    if v in ("", "usual", "auto", "default"):
+        return None
+    try:
+        if ":" in v:
+            m, sec = v.split(":", 1)
+            secs = int(m) * 60 + int(sec)
+        else:
+            secs = int(round(float(v.rstrip("m")) * 60))
+    except ValueError:
+        raise SystemExit(f"commercial time: {value!r} isn't a number of minutes (e.g. 4, 3.5 or 4:30)")
+    if not 0 <= secs <= 1200:
+        raise SystemExit("commercial time: between 0 and 20 minutes per half hour")
+    return secs
 
 
 def blocknews(value):
@@ -817,7 +876,10 @@ def fmtblock(b):
     ads = f"  (ads: {b['adcats']})" if b.get("adcats") else ""
     op = f"  (OP #{b['opid']})" if b.get("opid") else ""
     news = f"  (news {b['news']}s at the end)" if b.get("news") else ""
-    return f"{fmtdays(b['days']):16} {fmt(b['start'])}-{fmt(b['end'])}  {b['category']}{season}{ads}{op}{news}"
+    adtime = (f"  ({b['adtime'] // 60}:{b['adtime'] % 60:02d} of commercials per half hour)"
+              if b.get("adtime") is not None and musiccat(b["category"]) is not False else "")
+    return (f"{fmtdays(b['days']):16} {fmt(b['start'])}-{fmt(b['end'])}  {b['category']}{season}{ads}{op}{news}"
+            f"{adtime}")
 
 
 def planoverlaps(blocks):
@@ -850,6 +912,13 @@ def plangaps(blocks):
 
 
 def checkcategory(category):
+    only = musiccat(category)
+    if only is not False:
+        if not any(not only or hascat(r[0], only)
+                   for r in dbquery("SELECT category FROM content WHERE type = 'musicvideo'")):
+            print(f"note: no music videos{f' have category {only!r}' if only else ''} yet, so that block will air "
+                  f"filler (add some: addcontent.py musicvideos FOLDER{f' --category {only}' if only else ''})")
+        return
     if isinfoblock(category):
         if not dbquery("SELECT id FROM content WHERE type = 'infomercial' AND timeslotlen > 0"):
             print("note: there are no infomercials yet, so that block will air filler "
@@ -894,10 +963,11 @@ def showplan(channel):
             print(f"     {fmtdays(days):16} {fmt(start)}-{fmt(end)}")
 
 
-def planadd(channel, days, times, category, season=None, adcats=None, opid=None, news=None):
+def planadd(channel, days, times, category, season=None, adcats=None, opid=None, news=None, adtime=None):
     days = parsedays(days)
     opid = blockop(opid)
     news = blocknews(news)
+    adtime = blockadtime(adtime)
     start, end = parsetimes(times)
     checkseason(channel, season)
     new = {"id": "new", "days": days, "start": start, "end": end, "category": category, "season": season}
@@ -909,9 +979,9 @@ def planadd(channel, days, times, category, season=None, adcats=None, opid=None,
                          "edit or remove that block first")
     newid = getmaxid("id", "plan")
     adcats = catlist(adcats) or None
-    dbexec("INSERT INTO plan (id, channel, days, starttime, endtime, category, season, adcats, opid, news) "
-           "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-           (newid, int(channel), ",".join(days), start, end, category, season, adcats, opid, news))
+    dbexec("INSERT INTO plan (id, channel, days, starttime, endtime, category, season, adcats, opid, news, adtime) "
+           "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+           (newid, int(channel), ",".join(days), start, end, category, season, adcats, opid, news, adtime))
     checkcategory(category)
     checkadcats(adcats)
     return newid
@@ -936,7 +1006,7 @@ def checkadcats(adcats):
 
 
 def planedit(channel, blockid, days=None, times=None, category=None, season=None, noseason=False, adcats=None,
-             opid=None, news=None):
+             opid=None, news=None, adtime=None):
     """adcats: None leaves them as they are; '' clears them. opid: None leaves
     the block's OP as it is; '' or 0 removes it; else an OP clip's id."""
     blocks = planrows(channel)
@@ -960,14 +1030,17 @@ def planedit(channel, blockid, days=None, times=None, category=None, season=None
         b["opid"] = blockop(opid)
     if news is not None:
         b["news"] = blocknews(news)
+    if adtime is not None:
+        b["adtime"] = blockadtime(adtime)
     clashes = [c for c in planoverlaps(blocks) if b in c[:2]]
     if clashes:
         a, o, d = clashes[0]
         other = o if a is b else a
         raise SystemExit(f"that would overlap #{other['id']} {fmtblock(other)} on {fmtdays(d)}")
     dbexec("UPDATE plan SET days = %s, starttime = %s, endtime = %s, category = %s, season = %s, adcats = %s, "
-           "opid = %s, news = %s WHERE id = %s", (",".join(b["days"]), b["start"], b["end"], b["category"],
-                                                  b["season"], b["adcats"] or None, b["opid"], b["news"], blockid))
+           "opid = %s, news = %s, adtime = %s WHERE id = %s",
+           (",".join(b["days"]), b["start"], b["end"], b["category"], b["season"], b["adcats"] or None, b["opid"],
+            b["news"], b["adtime"], blockid))
     checkcategory(b["category"])
     if adcats:
         checkadcats(b["adcats"])
@@ -1424,7 +1497,8 @@ def main(argv):
     q.add_argument("days", help="e.g. mon-fri, weekends, 1,2,3,4,5")
     q.add_argument("times", help="HH:MM-HH:MM, e.g. 06:00-09:00 (24:00 for midnight)")
     q.add_argument("category", help="show category, 'movie' (any movie), 'movie:NAME' (only movies in category "
-                                    "NAME) or 'infomercials'")
+                                    "NAME), 'infomercials', or 'music' (music videos, packed into half hours) / "
+                                    "'music:NAME' (only those in category NAME)")
     q.add_argument("--season", help="only in this season (see: schedule.py seasons list CHANNEL)")
     q.add_argument("--ads", metavar="CATEGORIES",
                    help="commercials to play, e.g. kids, 'kids, toys', or -beer to leave beer out "
@@ -1433,6 +1507,8 @@ def main(argv):
                                               "in front of its first show")
     q.add_argument("--news", metavar="SECONDS", help="a news slot at the end of the block (on = 90 s): the "
                                                      "channel's newest newscast plays there")
+    q.add_argument("--ad-time", metavar="MINUTES", help="music blocks: commercial time per half hour, e.g. 4 or "
+                                                        "4:30 (default: the channel's usual)")
     q = psub.add_parser("edit", help="change a block")
     q.add_argument("channel", type=int)
     q.add_argument("blockid", type=int)
@@ -1444,6 +1520,8 @@ def main(argv):
     q.add_argument("--ads", metavar="CATEGORIES", help="commercials to play, -name to leave one out ('' for any)")
     q.add_argument("--op", metavar="ID", help="the block's OP clip, run at its start (0 or none: no OP)")
     q.add_argument("--news", metavar="SECONDS", help="the block's news slot at its end (on = 90 s; off: none)")
+    q.add_argument("--ad-time", metavar="MINUTES", help="music blocks: commercial time per half hour "
+                                                        "(usual: the channel's usual)")
     q = psub.add_parser("remove", help="remove a block")
     q.add_argument("channel", type=int)
     q.add_argument("blockid", type=int)
@@ -1530,13 +1608,13 @@ def main(argv):
     if a.cmd == "plan":
         if a.plancmd == "add":
             try:
-                planadd(a.channel, a.days, a.times, a.category, a.season, a.ads, a.op, a.news)
+                planadd(a.channel, a.days, a.times, a.category, a.season, a.ads, a.op, a.news, a.ad_time)
             except ValueError as e:
                 raise SystemExit(str(e))
         elif a.plancmd == "edit":
             try:
                 planedit(a.channel, a.blockid, a.days, a.times, a.category, a.season, a.no_season, a.ads, a.op,
-                         a.news)
+                         a.news, a.ad_time)
             except ValueError as e:
                 raise SystemExit(str(e))
         elif a.plancmd == "remove":

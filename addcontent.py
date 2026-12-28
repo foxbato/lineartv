@@ -11,6 +11,7 @@ Needs LINEARTV_SQLITE (or, for MariaDB, LINEARTV_DB_PASS) in the environment.
 import argparse
 from pathlib import Path
 import json
+import math
 import os
 import re
 from collections import Counter
@@ -244,6 +245,111 @@ def addinfomercials(paths, recursive=False, dryrun=False, check=False):
             print(f"skipped {f}: {ex}")
     print(f"{'found' if dryrun else 'added'} {len(files) - skipped if dryrun else len(added)} infomercial"
           f"{'s' if (len(files) - skipped if dryrun else len(added)) != 1 else ''}"
+          + (f"; {skipped} already in the library" if skipped else ""))
+    if dryrun and check and tocheck:
+        checkfiles(tocheck)
+    return added
+
+
+# ---------------------------------------------------------------------------
+# Music videos: plan blocks with the category 'music' (or 'music:NAME', only
+# those in category NAME) pack them into half hours, commercials at the end of each
+# ---------------------------------------------------------------------------
+def musictags(path):
+    """(artist, title, year) from a file's own tags; each None if it has none."""
+    try:
+        out = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format_tags:stream_tags', '-of', 'json',
+                              str(path)], capture_output=True, text=True, timeout=30).stdout
+        info = json.loads(out or "{}")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None, None, None
+    tags = {}
+    for d in [info.get("format", {}).get("tags", {})] + [st.get("tags", {}) for st in info.get("streams", [])]:
+        for k, v in (d or {}).items():
+            tags.setdefault(k.lower(), str(v).strip())
+    artist = tags.get("artist") or tags.get("album_artist") or None
+    title = tags.get("title") or None
+    m = re.match(r"(\d{4})", tags.get("date") or tags.get("year") or "")
+    return artist, title, int(m.group(1)) if m else None
+
+
+def musictitle(path):
+    """'Artist - Title' and the year for a music video: from its tags if it
+    has an artist and a title, else from its file name ('a-ha - Take On Me
+    (1985) [djV11Xbc914].mkv' -> 'a-ha - Take On Me', 1985)."""
+    artist, title, year = musictags(path)
+    if artist and title:
+        return f"{artist} - {title}", year
+    name = stripytid(os.path.splitext(os.path.basename(str(path)))[0])
+    name = re.sub(r"\s*\[[^]]*\]\s*", " ", name)                  # [Official Video], [id]
+    m = re.search(r"\s*\(((?:19|20)\d\d)\)", name)
+    if m:
+        year = year or int(m.group(1))
+        name = name[:m.start()] + name[m.end():]
+    name = re.sub(r"\s*\((?:official|music|hd|hq|remaster)[^)]*\)", "", name, flags=re.I)
+    name = re.sub(r"_+", " ", name)
+    name = re.sub(r"\s*-\s*", " - ", name, count=1) if " - " not in name and "-" in name else name
+    return re.sub(r"\s+", " ", name).strip(" -") or os.path.basename(str(path)), year
+
+
+def addmusicvideo(sourcepath, category=None, title=None, year=None, segments=None):
+    """Add a music video: titled 'Artist - Title' (from its tags or file name
+    unless given), its categories as given (e.g. '80s, rock'). It plays whole,
+    or just `segments` ('start-end;...') if given."""
+    sourcepath = str(sourcepath).replace("\\", "")
+    if segments:
+        length = sum(getlen(p.strip()) for p in segments.split(";") if p.strip())
+    else:
+        length = gettime(sourcepath)
+    if not length:
+        raise RuntimeError("can't read the length of " + sourcepath)
+    segments = segments or f"0.000-{length:.3f}"
+    if not title:
+        title, found = musictitle(sourcepath)
+        year = year or found
+    newmaxid = getmaxid('id', 'content')
+    dbexec("INSERT INTO content (id, type, title, year, timeslotlen, sourcepath, segments, category) "
+           "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+           (newmaxid, "musicvideo", title, year, int(math.ceil(length)), sourcepath, segments,
+            catlist(category) or None))
+    return newmaxid
+
+
+def addmusicvideos(paths, recursive=False, dryrun=False, check=False, category=None):
+    """Add every video file in the given folders (and files) as a music video.
+    Files already in the library as music videos are skipped. Returns the new ids."""
+    files = []
+    for p in paths:
+        p = p.replace("\\", "")
+        if os.path.isdir(p):
+            found = get_files_pathlib(p) if recursive else [Path(p) / f for f in sorted(os.listdir(p))]
+            files += sorted(str(f) for f in found if os.path.isfile(f) and os.path.splitext(str(f))[1].lower() in INFO_EXT)
+        elif os.path.isfile(p):
+            files.append(p)
+        else:
+            print(f"skipped {p}: no such file or folder")
+    have = {r[0] for r in dbquery("SELECT sourcepath FROM content WHERE type = 'musicvideo'")}
+    added, skipped, total = [], 0, 0.0
+    tocheck = [f for f in files if f not in have]
+    cats = catlist(category)
+    for f in files:
+        if f in have:
+            skipped += 1
+            continue
+        if dryrun:
+            length = gettime(f) or 0
+            total += length
+            title, year = musictitle(f)
+            print(f"would add: {title}{f' ({year})' if year else ''}  {_mmss(length)}  {f}")
+            continue
+        try:
+            added.append(addmusicvideo(f, cats))
+        except RuntimeError as ex:
+            print(f"skipped {f}: {ex}")
+    n = len(tocheck) if dryrun else len(added)
+    print(f"{'found' if dryrun else 'added'} {n} music video{'s' if n != 1 else ''}"
+          + (f" ({total / 3600:.1f} hours)" if dryrun and total else "")
+          + (f" in category {cats}" if cats else "")
           + (f"; {skipped} already in the library" if skipped else ""))
     if dryrun and check and tocheck:
         checkfiles(tocheck)
@@ -1638,14 +1744,14 @@ def listsummary():
     print(f"  {shows:6} show{'' if shows == 1 else 's'}")
     for ctype, label in (("show", "episodes"), ("movie", "movies"), ("commercial", "commercials"),
                          ("bumper", "bumpers"), ("testcard", "test cards"), ("op", "openings"), ("ed", "endings"),
-                         ("infomercial", "infomercials")):
+                         ("infomercial", "infomercials"), ("musicvideo", "music videos")):
         n = dbquery("SELECT COUNT(*) FROM content WHERE type = %s", (ctype,))[0][0]
         pending = dbquery("SELECT COUNT(*) FROM content WHERE type = %s AND segments = 'autogen'",
                           (ctype,))[0][0]
         if n == 1:
             label = {"episodes": "episode", "movies": "movie", "commercials": "commercial",
                      "bumpers": "bumper", "test cards": "test card", "openings": "opening",
-                     "endings": "ending", "infomercials": "infomercial"}[label]
+                     "endings": "ending", "infomercials": "infomercial", "music videos": "music video"}[label]
         print(f"  {n:6} {label}" + (f"  ({pending} with breaks pending)" if pending else ""))
     print("\nMore detail: addcontent.py list shows|episodes SHOWID|movies|commercials|bumpers|testcard|op|ed")
 
@@ -1717,7 +1823,7 @@ def listfillers(ctype, category=None):
         rows = dbquery("SELECT id, segments, category, sourcepath FROM content "
                        "WHERE type = %s ORDER BY sourcepath, id", (ctype,))
     if not rows:
-        print(f"no {({'testcard': 'test card'}.get(ctype, ctype))}s" + (f" in category {category!r}" if category else ""))
+        print(f"no {({'testcard': 'test card', 'musicvideo': 'music video'}.get(ctype, ctype))}s" + (f" in category {category!r}" if category else ""))
         return
     total = 0
     print(f"{'id':>6}  {'length':>7}  {'category':12} file")
@@ -1799,6 +1905,22 @@ def main(argv):
     p.add_argument("--dry-run", action="store_true", help="list what would be added")
     p.add_argument("--check", action="store_true", help="with --dry-run: also try each file the way a build "
                                                          "cuts it (playout.py check)")
+
+    p = sub.add_parser("musicvideos", help="add every video in folders (or files) as music videos, titled "
+                                           "'Artist - Title' from their tags or file names")
+    p.add_argument("paths", nargs="+", metavar="FOLDER_OR_FILE")
+    p.add_argument("--category", help="their categories, e.g. '80s, rock' (a 'music:80s' plan block plays "
+                                      "only those in 80s)")
+    p.add_argument("--recursive", action="store_true", help="look in subfolders too")
+    p.add_argument("--dry-run", action="store_true", help="list what would be added")
+    p.add_argument("--check", action="store_true", help="with --dry-run: also try each file the way a build "
+                                                         "cuts it (playout.py check)")
+
+    p = sub.add_parser("musicvideo", help="add one music video (aired by 'music' plan blocks)")
+    p.add_argument("file")
+    p.add_argument("--title", help="'Artist - Title' (default: from its tags or file name)")
+    p.add_argument("--year", type=int)
+    p.add_argument("--category", help="e.g. '80s, rock'")
 
     p = sub.add_parser("infomercial", help="add an infomercial (aired by 'infomercials' plan blocks)")
     p.add_argument("file")
@@ -1933,7 +2055,8 @@ def main(argv):
     p = sub.add_parser("autocrop", help="detect black borders and set crop values")
     p.add_argument("--id", type=int, action="append", help="only this content id (repeatable)")
     p.add_argument("--show", type=int, help="only this show's episodes")
-    p.add_argument("--type", choices=["show", "movie", "commercial", "bumper", "testcard", "op", "ed", "infomercial"],
+    p.add_argument("--type", choices=["show", "movie", "commercial", "bumper", "testcard", "op", "ed", "infomercial",
+                                       "musicvideo"],
                    help="only this kind of content")
     p.add_argument("--force", action="store_true", help="also redo items that already have crop values")
     p.add_argument("--dry-run", action="store_true", help="show what it would set, change nothing")
@@ -1941,9 +2064,9 @@ def main(argv):
     p = sub.add_parser("list", help="show what's in the library")
     p.add_argument("what", nargs="?", default="summary",
                    choices=["summary", "shows", "episodes", "movies", "commercials", "bumpers", "testcard", "op", "ed",
-                            "infomercials"])
+                            "infomercials", "musicvideos"])
     p.add_argument("showid", nargs="?", type=int, help="for 'episodes': the show's id")
-    p.add_argument("--category", help="for shows and commercials: only this category")
+    p.add_argument("--category", help="for shows, commercials and music videos: only this category")
 
     argv = dashvalues(argv, {"--ads"})
     if argv[:1] == ["adcats"]:
@@ -1988,6 +2111,8 @@ def main(argv):
             listmovies()
         elif a.what == "commercials":
             listfillers("commercial", a.category)
+        elif a.what == "musicvideos":
+            listfillers("musicvideo", a.category)
         else:
             listfillers({"bumpers": "bumper", "testcard": "testcard", "op": "op", "ed": "ed",
                          "infomercials": "infomercial"}[a.what])
@@ -2023,6 +2148,11 @@ def main(argv):
         addinfomercial(a.title, a.file, a.slot, a.segments, a.description)
     elif a.cmd == "infomercials":
         addinfomercials(a.paths, a.recursive, a.dry_run, a.check)
+    elif a.cmd == "musicvideos":
+        addmusicvideos(a.paths, a.recursive, a.dry_run, a.check, a.category)
+    elif a.cmd == "musicvideo":
+        cid = addmusicvideo(a.file, a.category, a.title, a.year)
+        print(f"music video #{cid}: {dbquery('SELECT title FROM content WHERE id = %s', (cid,))[0][0]}")
     elif a.cmd in ("commercial", "bumper", "testcard", "op", "ed"):
         category = getattr(a, "category", None)
         print("content id", addfiller(a.cmd, a.file, a.segments, category, *crop(), title=getattr(a, "title", None)))

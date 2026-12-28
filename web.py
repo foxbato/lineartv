@@ -49,7 +49,7 @@ VIDEO_EXT = {".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mpg", ".mpeg", ".vob", ".
              ".webm", ".flv", ".divx", ".ogm"}
 SEASONHUES = [205, 130, 45, 15, 280, 330, 170, 90]
 KINDS = {"commercial": "Commercials", "bumper": "Bumpers", "testcard": "Test card",
-         "op": "Openings (OP)", "ed": "Endings (ED)", "infomercial": "Infomercials"}
+         "op": "Openings (OP)", "ed": "Endings (ED)", "infomercial": "Infomercials", "musicvideo": "Music videos"}
 OP_PLACES = {"before": "before part 1", "break": "before part 1, then a break", "cold": "after part 1 (cold open)"}
 ED_PLACES = {"after": "right after the last part", "final": "after the final break"}
 
@@ -220,6 +220,12 @@ when all of its seasonal ones are in season. It&#39;s week {week} now. Takes eff
 <tr><td><input name="newcat" class="s" placeholder="another category"></td><td></td>
 <td><input name="newweeks" class="s" placeholder="e.g. 48-53"></td><td></td></tr></table>
 <button class="go">Save</button></form></div>"""
+
+
+def musiccats():
+    """Every category any music video is in."""
+    return _cats("SELECT DISTINCT category FROM content WHERE type = 'musicvideo' "
+                 "AND category IS NOT NULL AND category <> ''")
 
 
 def fillercats():
@@ -738,13 +744,25 @@ def page_plan(r, n):
         adcats = fillercats()
     clashes = S.planoverlaps(blocks)
     clashids = {x["id"] for a, b, _ in clashes for x in (a, b)}
+    usualnote = ""
+    if any(S.musiccat(b["category"]) is not False for b in blocks):
+        try:
+            import playout as P
+            with LOCK:
+                P._MUSIC.clear()
+                secs = P.usualadtime(ch)
+                n_ = P._MUSIC.get("usualfrom")
+            usualnote = (f": here {secs // 60}:{secs % 60:02d}, from {n_} programmes" if n_ else
+                         f": this channel has none, so {secs // 60}:{secs % 60:02d}")
+        except Exception:
+            usualnote = ""
     rows = ""
     for b in blocks:
         fid = f"f{b['id']}"
         rows += f"""<tr id="b{b['id']}"><td class="num dim">#{b['id']}</td>
 <td><div class="row" style="gap:6px">{dayboxes('', b['days'], fid)}</div></td>
 <td><input name="start" class="xs" form="{fid}" value="{hm(b['start'])}"> - <input name="end" class="xs" form="{fid}" value="{hm(b['end'])}"></td>
-<td><input name="category" class="m" list="cats" form="{fid}" value="{e(b['category'])}"></td>
+<td><input name="category" class="m" list="cats" form="{fid}" value="{e(b['category'])}">{musicadtime(b, fid)}</td>
 <td><input name="adcats" class="s" list="fcats" form="{fid}" value="{e(b['adcats'])}" placeholder="any"></td>
 <td>{themeselect("opid", "op", b.get("opid")).replace('<select name="opid">', f'<select name="opid" form="{fid}">')}</td>
 <td><input name="news" class="xs" form="{fid}" value="{b.get('news') or ''}" placeholder="none" title="Seconds of news at the end of the block (90 is usual); empty for none"></td>
@@ -777,7 +795,8 @@ schedule, including hand edits. The nightly job regenerates each season {S.REGEN
     body = f"""<div class="crumbs"><a href="/">Channels</a> / <a href="/channel/{ch}">{ch} {e(c['name'])}</a></div>
 <h1>Plan: channel {ch}</h1>{warn}
 <p class="dim">Which category airs when. Blocks for one season only are striped. Category "infomercials" schedules infomercials. Category "movie" schedules movies; "movie:<i>name</i>" only movies in that category
-(tag one movie <i>loop</i> and a <i>movie:loop</i> block plays it over and over).</p>
+(tag one movie <i>loop</i> and a <i>movie:loop</i> block plays it over and over). Category "music" plays music videos in half hours;
+"music:<i>name</i>" only those in that category.</p>
 {weekgrid(blocks, clashids)}
 <h2>Blocks</h2><div class="panel"><table><tr><th class="num">id</th><th>days</th><th>time</th><th>category</th><th>ads</th><th>OP</th><th>news</th><th>season</th><th></th></tr>{rows}</table>
 <p class="dim small">Ads: which commercials play in the block (matched against commercials' categories); empty = any.
@@ -787,7 +806,10 @@ OP: an opening run at the start of the block, in front of its first show (and be
 its time from that slot's commercials, and is left out with a warning in the build log if the slot has no room.<br>
 News: seconds of news at the end of the block (90 is usual). The channel's newest newscast from its news folder
 (set on the channel page) plays there when it airs; when there's none new enough, the commercials built into
-the slot play instead. The block's last show gives up that time from its commercials.</p></div>
+the slot play instead. The block's last show gives up that time from its commercials.<br>
+Music: category <i>music</i> plays music videos (<i>music:80s</i>: only those in category 80s), packed into half
+hours with the commercials at the end of each. Their commercial time is the channel's usual (what its shows'
+slots leave after the programme{usualnote}) unless set on the block, in minutes per half hour.</p></div>
 <h2>Add a block</h2><div class="panel"><form method="post" action="/plan/{ch}/add" class="row">
 <div class="row" style="gap:6px">{dayboxes('', [])}</div>
 <label>From<input name="start" class="xs" placeholder="06:00" required></label>
@@ -796,10 +818,23 @@ the slot play instead. The block's last show gives up that time from its commerc
 <label>Ads<input name="adcats" class="s" list="fcats" placeholder="any"></label>
 <label>OP {themeselect("opid", "op", None)}</label>
 <label title="Seconds of news at the end of the block (90 is usual); empty for none">News (s)<input name="news" class="xs" placeholder="none"></label>
+<label title="Music blocks only: minutes of commercials in each half hour (e.g. 4 or 4:30); empty for the channel's usual">Music: ad min/½h<input name="adtime" class="xs" placeholder="usual"></label>
 <label>Season{seasonselect(snames, None)}</label><button class="go">Add</button></form>
 <p class="dim small">Times are HH:MM, 24-hour; use 24:00 for midnight at the end of the day.</p></div>
-{gapnote}{gen}{datalist("cats", cats + ["movie", "infomercials"] + ["movie:" + c for c in moviecats()])}{datalist("fcats", adcats)}"""
+{gapnote}{gen}{datalist("cats", cats + ["movie", "infomercials", "music"] + ["movie:" + c for c in moviecats()]
+                         + ["music:" + c for c in musiccats()])}{datalist("fcats", adcats)}"""
     return layout(f"Plan {ch}", body, "channels", r.msg)
+
+
+def musicadtime(b, fid):
+    """A music block's commercial time field, for its row on the plan page."""
+    if S.musiccat(b["category"]) is False:
+        return ""
+    v = b.get("adtime")
+    val = f"{v // 60}:{v % 60:02d}" if v is not None else ""
+    return (f'<div class="small dim" style="margin-top:4px" title="Minutes of commercials in each half hour (e.g. 4 or '
+            f'4:30); empty for the channel&#39;s usual">ads <input name="adtime" class="xs" form="{fid}" '
+            f'value="{val}" placeholder="usual"> min per ½ hour</div>')
 
 
 def post_plan_add(r, n):
@@ -808,7 +843,7 @@ def post_plan_add(r, n):
     except SystemExit as ex:
         back(f"/plan/{n}", False, str(ex))
     ok, out, _ = call(S.planadd, int(n), days, f"{r.f('start')}-{r.f('end')}", r.f("category"),
-                      r.f("season") or None, r.f("adcats"), r.f("opid"), r.f("news"))
+                      r.f("season") or None, r.f("adcats"), r.f("opid"), r.f("news"), r.f("adtime"))
     back(f"/plan/{n}", ok, out, "Block added.")
 
 
@@ -820,7 +855,7 @@ def post_plan_edit(r, n, bid):
     season = r.f("season")
     ok, out, _ = call(S.planedit, int(n), int(bid), days, f"{r.f('start')}-{r.f('end')}",
                       r.f("category") or None, season or None, not season, r.f("adcats"), r.f("opid"),
-                      r.f("news"))
+                      r.f("news"), r.f("adtime"))
     back(f"/plan/{n}", ok, out, f"Block #{bid} saved.")
 
 
@@ -985,7 +1020,8 @@ def page_library(r):
         shows = L.dbquery("SELECT COUNT(*) FROM shows")[0][0]
         counts = {t: L.dbquery("SELECT COUNT(*), SUM(CASE WHEN segments = 'autogen' THEN 1 ELSE 0 END) "
                                "FROM content WHERE type = %s", (t,))[0]
-                  for t in ("show", "movie", "commercial", "bumper", "testcard", "op", "ed", "infomercial")}
+                  for t in ("show", "movie", "commercial", "bumper", "testcard", "op", "ed", "infomercial",
+                            "musicvideo")}
         nocrop = L.dbquery("SELECT COUNT(*) FROM content WHERE cropw IS NULL OR cropw = 0")[0][0]
         nofp = L.dbquery("SELECT COUNT(*) FROM content WHERE type = 'commercial' AND "
                          "(fingerprint IS NULL OR fingerprint = '')")[0][0]
@@ -997,7 +1033,8 @@ def page_library(r):
              ("/fillers/bumper", counts["bumper"][0], "bumpers", None),
              ("/fillers/testcard", counts["testcard"][0], "test cards", None),
              ("/fillers/op", counts["op"][0], "openings (OP)", None), ("/fillers/ed", counts["ed"][0], "endings (ED)", None),
-             ("/fillers/infomercial", counts["infomercial"][0], "infomercials", None)]
+             ("/fillers/infomercial", counts["infomercial"][0], "infomercials", None),
+             ("/fillers/musicvideo", counts["musicvideo"][0], "music videos", None)]
     cardhtml = "".join(f'<a class="card" href="{u}"><b>{n or 0}</b>{t}'
                        + (f'<div class="warn small">{p} breaks pending</div>' if p else "") + "</a>"
                        for u, n, t, p in cards)
@@ -1496,7 +1533,8 @@ def page_fillers(r, kind):
               + (f'<div class="dim small">{(slots.get(cid) or 0) // 60}-min slot</div>' if kind == "infomercial" else "")
               + f' {play}</td>'
               + (f'<td><input class="s catedit" list="fcats" data-id="{cid}" value="{e(c)}" placeholder="none"'
-                 f' data-was="{e(c)}"><span class="saved dim small"></span></td>' if kind == "commercial" else f'<td>{chip(c)}</td>')
+                 f' data-was="{e(c)}"><span class="saved dim small"></span></td>' if kind in ("commercial", "musicvideo")
+                 else f'<td>{chip(c)}</td>')
               + f'<td>{notes(path, segs)}'
               f'{"" if cw else "<span class=tag>no crop</span>"}</td></tr>')
     if kind in ("op", "ed"):
@@ -1510,9 +1548,9 @@ def page_fillers(r, kind):
         t = re.sub(r'<tr id="r(\d+)">(.*?)</tr>',
                    lambda m: m.group(0)[:-5] + f'<td class="small">{", ".join(users.get(int(m.group(1)), [])) or "<span class=dim>not used</span>"}</td></tr>',
                    t, flags=re.S)
-    cats = fillercats() if kind == "commercial" else []
-    filt = ("<p><a class='btn' href='/fillers/commercial'>all</a> " + "".join(
-        f'<a class="btn" href="/fillers/commercial?category={q(c)}">{e(c)}</a> ' for c in cats) + "</p>") if cats else ""
+    cats = fillercats() if kind == "commercial" else musiccats() if kind == "musicvideo" else []
+    filt = (f"<p><a class='btn' href='/fillers/{kind}'>all</a> " + "".join(
+        f'<a class="btn" href="/fillers/{kind}?category={q(c)}">{e(c)}</a> ' for c in cats) + "</p>") if cats else ""
     pick = "" if r.q("folderpick") else r.q("pick")
     body = f"""<div class="crumbs"><a href="/library">Library</a></div><h1>{KINDS[kind]}</h1>{filt}
 <p class="dim">{len(rows)} clip{'s' if len(rows) != 1 else ''}, {A._mmss(total)} in total.
@@ -1524,13 +1562,13 @@ def page_fillers(r, kind):
 <h2>Add one</h2><div class="panel"><form method="post" action="/fillers/{kind}/add" class="row">
 <label>File<input name="file" class="l" value="{e(pick)}" required></label>
 <a class="btn" href="/browse?back={q('/fillers/' + kind)}&dir={q(os.path.dirname(pick) if pick else '')}">Browse…</a>
-<label>Title<input name="title" class="m"{' placeholder="e.g. Littl Bits opening"' if kind in ('op', 'ed') else ''}></label>
+<label>Title<input name="title" class="m"{' placeholder="e.g. Littl Bits opening"' if kind in ('op', 'ed') else ' placeholder="Artist - Title (default: from its tags or name)"' if kind == 'musicvideo' else ''}></label>
 <label>Segments<input name="segments" class="m" placeholder="whole file"></label>
-{'<label>Category<input name="category" class="s" list="fcats"></label>' if kind == 'commercial' else ''}
+{'<label>Category<input name="category" class="s" list="fcats"></label>' if kind in ('commercial', 'musicvideo') else ''}
 {'<label>Slot (minutes)<input name="slot" class="xs" placeholder="auto"></label><label>Description<input name="description" class="l"></label>' if kind == 'infomercial' else ''}
 <button class="go">Add</button></form>
-{'<p class="dim small">The slot defaults to its length rounded up to the next half hour. Plan blocks with the category <b>infomercials</b> schedule them, like movies: each one once before any repeat. An infomercial plays straight through: no breaks inside it, only the usual one at the end of its slot.</p>' if kind == 'infomercial' else ''}</div>{infobulk(r) if kind == 'infomercial' else ''}{datalist("fcats", cats)}
-{CATEDIT_JS if kind == 'commercial' else ''}{FLOATPLAYER}"""
+{'<p class="dim small">The slot defaults to its length rounded up to the next half hour. Plan blocks with the category <b>infomercials</b> schedule them, like movies: each one once before any repeat. An infomercial plays straight through: no breaks inside it, only the usual one at the end of its slot.</p>' if kind == 'infomercial' else ''}{MUSICHELP if kind == 'musicvideo' else ''}</div>{infobulk(r) if kind == 'infomercial' else ''}{musicbulk(r) if kind == 'musicvideo' else ''}{datalist("fcats", cats)}
+{CATEDIT_JS.replace("/fillers/commercial/category", f"/fillers/{kind}/category") if kind in ('commercial', 'musicvideo') else ''}{FLOATPLAYER}"""
     return layout(KINDS[kind], body, "library", r.msg)
 
 
@@ -1599,6 +1637,40 @@ def infobulk(r):
 its length rounded up to the next half hour. Files already in the library are skipped.</p></div>"""
 
 
+MUSICHELP = """<p class="dim small">Plan blocks with the category <b>music</b> play them (<b>music:80s</b>: only those in
+category 80s), packed into half hours: videos back to back, then the commercial break at the end of each half hour.
+Each half hour's videos are picked when its day file is built: the ones that have gone longest without airing on the
+channel first, so every one plays before any repeats. A video plays whole, or the segments set on its page.</p>"""
+
+
+def musicbulk(r):
+    pick = (r.q("pick") or "") if r.q("folderpick") else ""
+    return f"""<h2>Add a folder of them</h2><div class="panel"><form method="post" action="/musicvideos/bulk" class="row">
+<label>Folder on the server<input name="folder" class="l" value="{e(pick)}" required></label>
+<a class="btn" href="/browse?dirs=1&back={q('/fillers/musicvideo?folderpick=1')}&dir={q(pick)}">Browse…</a>
+<label>Categories<input name="category" class="s" list="fcats" placeholder="e.g. 80s, rock"></label>
+<label class="cb"><input type="checkbox" name="recursive"> subfolders too</label>
+<label class="cb"><input type="checkbox" name="dryrun" checked> dry run (just list what it finds)</label>
+<label class="cb" title="With a dry run: cut a few samples of each file the way a build would, to make sure playout can air it. Takes about a minute per file."><input type="checkbox" name="check"> and check playout can air them (slow)</label>
+<button class="go">Go</button></form>
+<p class="dim small">Every video file becomes a music video titled <i>Artist - Title</i>, from its tags if it has them,
+else from its file name (fix any on its page). Files already in the library are skipped.</p></div>"""
+
+
+def post_musicbulk(r):
+    folder = r.f("folder").strip()
+    if not os.path.isdir(folder):
+        back("/fillers/musicvideo", False, f"no such folder on the server: {folder}")
+    cats = normcats(r.f("category"))
+    argv = (["addcontent.py", "musicvideos", folder] + (["--recursive"] if r.has("recursive") else [])
+            + (["--category", cats] if cats else []))
+    follow = ("Add these music videos", argv) if r.has("dryrun") else None
+    jid = startjob(f"{'Look for' if follow else 'Add'} music videos: {os.path.basename(folder.rstrip('/')) or folder}",
+                   argv + (["--dry-run"] + (["--check"] if r.has("check") else []) if follow else []),
+                   backurl="/fillers/musicvideo", followup=follow)
+    raise Redirect(f"/job/{jid}")
+
+
 def post_infobulk(r):
     folder = r.f("folder").strip()
     if not os.path.isdir(folder):
@@ -1612,14 +1684,15 @@ def post_infobulk(r):
 
 
 def post_filler_category(r, kind):
-    if kind != "commercial":
+    if kind not in ("commercial", "musicvideo"):
         raise NotFound()
+    noun = "music video" if kind == "musicvideo" else "commercial"
     try:
         cid = int(r.f("id"))
     except ValueError:
-        raise JSONReply({"ok": False, "error": "which commercial?"})
-    if not db("SELECT id FROM content WHERE id = %s AND type = 'commercial'", (cid,)):
-        raise JSONReply({"ok": False, "error": f"no commercial #{cid}"})
+        raise JSONReply({"ok": False, "error": f"which {noun}?"})
+    if not db("SELECT id FROM content WHERE id = %s AND type = %s", (cid, kind)):
+        raise JSONReply({"ok": False, "error": f"no {noun} #{cid}"})
     cats = normcats(r.f("category"))
     dbx("UPDATE content SET category = %s WHERE id = %s", (cats, cid))
     raise JSONReply({"ok": True, "category": cats or ""})
@@ -1644,6 +1717,8 @@ def post_filler_add(r, kind):
                 raise SystemExit("give it a title (it's shown in the guide)")
             slot = intarg(r.f("slot"), "Slot", 1, 1440, blank=None)
             return A.addinfomercial(r.f("title").strip(), path, slot, segs, r.f("description").strip())
+        if kind == "musicvideo":
+            return A.addmusicvideo(path, normcats(r.f("category")), r.f("title").strip() or None, segments=segs)
         return A.addfiller(kind, path, segs, normcats(r.f("category")) if kind == "commercial" else None,
                            title=r.f("title").strip() or None)
     ok, out, cid = call(add)
@@ -1749,16 +1824,16 @@ def page_item(r, cid):
         f += [f'<label>Season<input name="seasonid" class="xs" value="{e(it["seasonid"])}"></label>',
               f'<label>Episode<input name="episodeid" class="xs" value="{e(it["episodeid"])}"></label>']
     f.append(f'<label>Title<input name="title" class="l" value="{e(it["title"])}"></label>')
-    if t == "movie":
+    if t in ("movie", "musicvideo"):
         f.append(f'<label>Year<input name="year" class="xs" value="{e(it["year"])}"></label>')
     if t in ("show", "movie", "infomercial"):
         f.append(f'<label style="flex:1 1 100%">Description (shown in the guide)'
                  f'<textarea name="description" rows="3" style="width:100%">{e(it["description"])}</textarea></label>')
     if t in ("show", "movie", "infomercial"):
         f.append(f'<label>Slot (minutes)<input name="slot" class="xs" value="{(it["timeslotlen"] or 0) // 60}"></label>')
-    if t in ("commercial", "movie"):
+    if t in ("commercial", "movie", "musicvideo"):
         f.append(f'<label>Categories<input name="category" class="m" list="fcats" value="{e(it["category"])}" '
-                 f'placeholder="e.g. kids, toys"></label>')
+                 f'placeholder="{"e.g. 80s, rock" if t == "musicvideo" else "e.g. kids, toys"}"></label>')
     if t == "show":
         sw = db("SELECT wide FROM shows WHERE id = %s", (it["showid"],))
         sw = sw[0][0] if sw and sw[0][0] in L.WIDE_MODES else L.WIDE_DEFAULT
@@ -1833,7 +1908,7 @@ def page_item(r, cid):
 {(f'<p class="dim">It&#39;s in the schedule ({scheduled} airing{"s" if scheduled != 1 else ""}). Removing it gives each airing '
    + ('another episode of the show (the one scheduled least).' if t == "show" else 'up: that time gets filler.') + '</p>') if scheduled else ''}
 <form method="post" action="/item/{it["id"]}/remove"><button class="danger"{confirm(("Remove this from the library? Its " + str(scheduled) + " scheduled airing(s) get " + ("another episode." if t == "show" else "filler.") if scheduled else "Remove this from the library?") + " The file itself is left alone.")}>Remove from the library</button></form>
-</div>{datalist("fcats", fillercats())}"""
+</div>{datalist("fcats", musiccats() if t == "musicvideo" else fillercats())}"""
     return layout(it["title"] or f"#{it['id']}", body, "library", r.msg)
 
 
@@ -1907,11 +1982,11 @@ def post_item(r, cid, action):
             sets["episodeid"] = intarg(r.f("episodeid"), "Episode", 0, 9999, blank=None)
         if it["type"] in ("show", "movie", "infomercial"):
             sets["timeslotlen"] = intarg(r.f("slot"), "Slot", 1, 1440) * 60
-        if it["type"] == "movie":
+        if it["type"] in ("movie", "musicvideo"):
             sets["year"] = intarg(r.f("year"), "Year", 1900, 2100, blank=None)
         if it["type"] in ("show", "movie", "infomercial"):
             sets["description"] = r.f("description").strip() or None
-        if it["type"] in ("commercial", "movie"):
+        if it["type"] in ("commercial", "movie", "musicvideo"):
             sets["category"] = normcats(r.f("category"))
         if it["type"] == "movie":
             sets["adcats"] = adcatsval(r.f("adcats"))
@@ -3144,6 +3219,8 @@ def page_status(r):
         cats = set(categories())
         moviecats_ = set(moviecats())
         infocount = db("SELECT COUNT(*) FROM content WHERE type = 'infomercial' AND timeslotlen > 0")[0][0]
+        musiccount = db("SELECT COUNT(*) FROM content WHERE type = 'musicvideo'")[0][0]
+        musiccats_ = set(musiccats())
         seasonnames, upcoming = {}, []
         for c in chans:
             try:
@@ -3228,7 +3305,11 @@ def page_status(r):
             notes.append("no plan")
         for b in pl:
             mc = S.moviecat(b["category"])
-            if S.isinfoblock(b["category"]):
+            mu = S.musiccat(b["category"])
+            if mu is not False:
+                if not musiccount or (mu and mu not in musiccats_):
+                    notes.append(f"block #{b['id']}: no music videos" + (f" in {mu!r}" if mu else ""))
+            elif S.isinfoblock(b["category"]):
                 if not infocount:
                     notes.append(f"block #{b['id']}: no infomercials in the library")
             elif mc is False and b["category"] not in cats:
@@ -3702,7 +3783,7 @@ ROUTES = [
     ("GET", r"/fillers/(\w+)", page_fillers), ("POST", r"/fillers/(\w+)/add", post_filler_add),
     ("POST", r"/fillers/(\w+)/category", post_filler_category),
     ("POST", r"/fillers/commercial/seasons", post_seasons),
-    ("POST", r"/infomercials/bulk", post_infobulk),
+    ("POST", r"/infomercials/bulk", post_infobulk), ("POST", r"/musicvideos/bulk", post_musicbulk),
     ("GET", r"/item/(\d+)", page_item), ("POST", r"/item/(\d+)/(edit|autocrop|remove|nudge|split|autogen)", post_item),
     ("GET", r"/splitcoms", page_splitcoms), ("POST", r"/splitcoms", post_splitcoms),
     ("GET", r"/jobs", page_jobs), ("GET", r"/job/(\d+)", page_job),

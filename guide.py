@@ -95,7 +95,8 @@ def buildxmltv(days=2, start=None, gaptitle=None, channels=None):
                            r["showtitle"] or "Programming",
                            subtitle=r["episodetitle"], desc=descs.get(r["id"]),
                            movie=(r["type"] == "movie"), season=r["seasonid"], episode=r["episodeid"],
-                           category="Shopping" if r["type"] == "infomercial" else None)
+                           category="Shopping" if r["type"] == "infomercial" else
+                           "Music" if r["type"] == "music" else None)
                 pos = max(pos, end)
     return ET.ElementTree(tv)
 
