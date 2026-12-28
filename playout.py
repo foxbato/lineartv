@@ -3193,6 +3193,18 @@ def _hungup(conn):
         return True
 
 
+def _client(handler):
+    """Who is asking: the address, or for a request through a reverse proxy on
+    this machine (Apache), the address the proxy says it came from; and
+    their player, as it names itself."""
+    who = handler.client_address[0]
+    fwd = handler.headers.get("X-Forwarded-For", "")
+    if fwd and (who.startswith("127.") or who == "::1"):
+        who = fwd.split(",")[0].strip() + " (via proxy)"
+    agent = " ".join(handler.headers.get("User-Agent", "").split())[:80]
+    return who, agent
+
+
 def _makehandler(relay, channel):
     class Handler(BaseHTTPRequestHandler):
         def _guide(self, body=True):
@@ -3221,8 +3233,10 @@ def _makehandler(relay, channel):
             if self.path.split("?")[0].lower() in GUIDE_PATHS:
                 return self._guide()
             q = relay.add()
-            who = self.client_address[0]
-            print(f"servechannel {channel}: {who} connected ({relay.count()} watching)", flush=True)
+            who, agent = _client(self)
+            began = time.monotonic()
+            print(f"servechannel {channel}: {who} connected" + (f" [{agent}]" if agent else "")
+                  + f" ({relay.count()} watching)", flush=True)
             try:
                 # a client that stops reading gets dropped: keep the kernel's
                 # buffer per client small, and give up on a write after 15s
@@ -3250,7 +3264,8 @@ def _makehandler(relay, channel):
                 relay.remove(q)
                 why = ("disconnected (channel stopped)" if relay.closed.is_set() else
                        "too slow, dropped" if q.dead else "disconnected")
-                print(f"servechannel {channel}: {who} {why} ({relay.count()} watching)", flush=True)
+                print(f"servechannel {channel}: {who} {why} after {fmtsecs(time.monotonic() - began)} "
+                      f"({relay.count()} watching)", flush=True)
 
         def log_message(self, *args):
             pass                                 # connects/disconnects are logged above
