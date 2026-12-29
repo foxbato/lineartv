@@ -796,7 +796,9 @@ schedule, including hand edits. The nightly job regenerates each season {S.REGEN
 <h1>Plan: channel {ch}</h1>{warn}
 <p class="dim">Which category airs when. Blocks for one season only are striped. Category "infomercials" schedules infomercials. Category "movie" schedules movies; "movie:<i>name</i>" only movies in that category
 (tag one movie <i>loop</i> and a <i>movie:loop</i> block plays it over and over). Category "music" plays music videos in half hours;
-"music:<i>name</i>" only those in that category.</p>
+"music:<i>name</i>" only those in that category. Category "mix:<i>name</i>" picks every slot at random from the episodes of all
+the shows in category <i>name</i> together (each equally likely, each once before any repeats, a different line-up each day):
+for documentaries kept as shows by slot length, say.</p>
 {weekgrid(blocks, clashids)}
 <h2>Blocks</h2><div class="panel"><table><tr><th class="num">id</th><th>days</th><th>time</th><th>category</th><th>ads</th><th>OP</th><th>news</th><th>season</th><th></th></tr>{rows}</table>
 <p class="dim small">Ads: which commercials play in the block (matched against commercials' categories); empty = any.
@@ -822,7 +824,7 @@ slots leave after the programme{usualnote}) unless set on the block, in minutes 
 <label>Season{seasonselect(snames, None)}</label><button class="go">Add</button></form>
 <p class="dim small">Times are HH:MM, 24-hour; use 24:00 for midnight at the end of the day.</p></div>
 {gapnote}{gen}{datalist("cats", cats + ["movie", "infomercials", "music"] + ["movie:" + c for c in moviecats()]
-                         + ["music:" + c for c in musiccats()])}{datalist("fcats", adcats)}"""
+                         + ["music:" + c for c in musiccats()] + ["mix:" + c for c in cats])}{datalist("fcats", adcats)}"""
     return layout(f"Plan {ch}", body, "channels", r.msg)
 
 

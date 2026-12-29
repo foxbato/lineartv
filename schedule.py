@@ -413,6 +413,12 @@ def keepparts(episodes):
     order, so the show airs part 1, then part 2 at its next airing, and so on.
     An unmarked episode named like a story ("The Pilot" with "The Pilot (Part 2)")
     is its part 1. Episode rows as geteps gives them (title at [5])."""
+    return [ep for u in storyunits(episodes) for ep in u]
+
+
+def storyunits(episodes):
+    """keepparts' stories: [[episode, ...]] shuffled, each multi-part story one
+    list in part order, every other episode a list of its own."""
     stories, units = {}, []
     for ep in episodes:
         pi = partinfo(ep[5])
@@ -446,7 +452,7 @@ def keepparts(episodes):
         split.append(cur)
     units = split
     random.shuffle(units)
-    return [ep for u in units for _, ep in u]
+    return [[ep for _, ep in u] for u in units]
 
 
 def pickepisodes(show, category):
@@ -599,6 +605,57 @@ def schedmusic(channel, weeks, days, blockstart, blockend, category):
                 ptr += length
 
 
+def mixcat(category):
+    """For a mixed block ('mix:history'): 'history', the category whose shows'
+    episodes it picks from. False if it isn't one."""
+    c = (category or "").strip()
+    return c[4:].strip() if c.lower().startswith("mix:") and c[4:].strip() else False
+
+
+def schedmix(channel, weeks, days, blockstart, blockend, category, rotations):
+    """A mixed block: each slot gets an episode picked at random from every
+    show in the category together (e.g. documentaries kept as 'History 30',
+    'History 60' by slot length), each equally likely whatever its show or
+    length; every one airs once before any repeats (the rotation is shared by
+    the category's mixed blocks in this run), and each day is laid out on its
+    own. A multi-part story airs its parts back to back."""
+    only = mixcat(category)
+    shows = [tuple(r[:5]) for r in dbquery("SELECT id, title, timeslotlen, serial, seasonlock, category FROM shows")
+             if hascat(r[5], only) and r[2]]
+    units = []                              # (show, [episodes]) to air together
+    for sh in shows:
+        for u in storyunits(list(geteps(sh[0], sh[2], "none"))):
+            units.append((sh, u))
+    if not units:
+        print(f"generate: no episodes in the shows of category {only!r}; the {category!r} block airs filler")
+        return
+    rot = rotations.setdefault(("mix", only.lower()), {"left": []})
+    left = rot["left"]                      # units not aired yet in this rotation
+    ulen = lambda u: int(u[0][2]) * len(u[1])
+    shortest = min(ulen(u) for u in units)
+    mine = [d for d in DAYNAMES if d in days]
+    for week in weeks:
+        for day in mine:
+            ptr = blockstart
+            while blockend - ptr >= shortest:
+                remain = blockend - ptr
+                fits = [u for u in left if ulen(u) <= remain]
+                if not fits:
+                    # every one that fits has aired: start the rotation again
+                    left[:] = [u for u in units if u not in left] + left
+                    fits = [u for u in left if ulen(u) <= remain]
+                    if not fits:
+                        break
+                sh, eps = random.choice(fits)
+                left.remove((sh, eps))
+                for ep in eps:
+                    fields = {"type": "show", "contentid": ep[0], "showid": sh[0], "seasonid": ep[2],
+                              "episodeid": ep[3], "showtitle": sh[1], "episodetitle": ep[5],
+                              "episodedes": ep[6], "length": int(sh[2])}
+                    addsched(channel, week, ptr, fields, category, day=day)
+                    ptr += int(sh[2])
+
+
 INFOMERCIALS = "infomercials"      # the plan category that schedules infomercials
 
 
@@ -713,6 +770,8 @@ def _mkschedule(channel, weeks):
             schedmovies(channel, bweeks, b["days"], b["start"], b["end"], b["category"], "infomercial")
         elif musiccat(b["category"]) is not False:
             schedmusic(channel, bweeks, b["days"], b["start"], b["end"], b["category"])
+        elif mixcat(b["category"]) is not False:
+            schedmix(channel, bweeks, b["days"], b["start"], b["end"], b["category"], rotations)
         elif moviecat(b["category"]) is not False:
             schedmovies(channel, bweeks, b["days"], b["start"], b["end"], b["category"])
         else:
@@ -912,6 +971,11 @@ def plangaps(blocks):
 
 
 def checkcategory(category):
+    mix = mixcat(category)
+    if mix is not False:
+        if not any(hascat(r[0], mix) for r in dbquery("SELECT category FROM shows WHERE timeslotlen > 0")):
+            print(f"note: no shows have category {mix!r} yet, so that block will air filler")
+        return
     only = musiccat(category)
     if only is not False:
         if not any(not only or hascat(r[0], only)
@@ -1497,8 +1561,9 @@ def main(argv):
     q.add_argument("days", help="e.g. mon-fri, weekends, 1,2,3,4,5")
     q.add_argument("times", help="HH:MM-HH:MM, e.g. 06:00-09:00 (24:00 for midnight)")
     q.add_argument("category", help="show category, 'movie' (any movie), 'movie:NAME' (only movies in category "
-                                    "NAME), 'infomercials', or 'music' (music videos, packed into half hours) / "
-                                    "'music:NAME' (only those in category NAME)")
+                                    "NAME), 'infomercials', 'music' (music videos, packed into half hours) / "
+                                    "'music:NAME' (only those in category NAME), or 'mix:NAME' (episodes picked "
+                                    "at random from all the shows in category NAME together)")
     q.add_argument("--season", help="only in this season (see: schedule.py seasons list CHANNEL)")
     q.add_argument("--ads", metavar="CATEGORIES",
                    help="commercials to play, e.g. kids, 'kids, toys', or -beer to leave beer out "
