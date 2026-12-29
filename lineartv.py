@@ -262,6 +262,56 @@ WIDE_DEFAULT = "letterbox"
 _GEOM = {}
 
 
+# ffmpeg's fast seek (-ss before -i) in MPEG transport and program streams
+# (.ts, .m2ts, .mpg, .vob: recordings) can land several frames off, on a
+# nearby keyframe; in other containers it's exact. For those files the cut
+# seeks a little early and trims to the exact frame by the file's own timestamps.
+EXACTSEEK_PAD = 5.0      # seconds before the cut to seek to
+EXACTSEEK_VERSION = 1    # in the clip cache key of such files (cut again when this changes)
+_SEEKINFO = {}
+
+
+def seekstart(path):
+    """For an MPEG transport or program stream: its start time (seconds, the
+    timestamp its first frame has). None for any other file."""
+    path = str(path)
+    if path not in _SEEKINFO:
+        val = None
+        try:
+            out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=format_name,start_time",
+                                  "-of", "default=nw=1", path], capture_output=True, text=True, timeout=60).stdout
+            info = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
+            names = set(info.get("format_name", "").split(","))
+            if names & {"mpegts", "mpeg", "vob", "mpegvideo"}:
+                try:
+                    val = float(info.get("start_time"))
+                except (TypeError, ValueError):
+                    val = 0.0
+        except (OSError, subprocess.SubprocessError, ValueError):
+            val = None
+        _SEEKINFO[path] = val
+    return _SEEKINFO[path]
+
+
+def seekargs(path, start, length=None):
+    """How to start reading `path` at `start` seconds exactly: (input
+    options to put before -i, video filter to put first, audio filter to put
+    first). For most files that's just -ss (exact already) and no filters;
+    for MPEG transport/program streams, an earlier seek, the file's own
+    timestamps kept (-copyts), and trims to the exact start (and `length`)."""
+    start = max(float(start), 0.0)
+    st = seekstart(path)
+    if st is None:
+        opts = ["-ss", f"{start:.3f}"] + (["-t", f"{length:.3f}"] if length is not None else [])
+        return opts, "", ""
+    pre = max(start - EXACTSEEK_PAD, 0.0)
+    at = st + start
+    dur = f":duration={length:.6f}" if length is not None else ""
+    opts = ["-copyts", "-ss", f"{pre:.3f}"] + (["-t", f"{length + start - pre + 1:.3f}"] if length is not None else [])
+    return (opts, f"trim=start={at:.6f}{dur},setpts=PTS-STARTPTS",
+            f"atrim=start={at:.6f}{dur},asetpts=PTS-STARTPTS")
+
+
 def videogeometry(path):
     """(width, height, sample aspect ratio) of a file's video, or None. Remembered per file."""
     if path in _GEOM:

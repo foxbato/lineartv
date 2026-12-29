@@ -35,7 +35,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from pymediainfo import MediaInfo
 
-from lineartv import (dbquery, dbexec, hascat, LOUD_TARGET, loudtarget, compositelevel, showcomposite, scramblestyle, newsmaxage, MEDIA_ROOT, FRAME, DAYNAMES, chanstr, dayschedule, enabledchannels,
+from lineartv import (dbquery, dbexec, hascat, seekargs, seekstart, EXACTSEEK_VERSION, LOUD_TARGET, loudtarget, compositelevel, showcomposite, scramblestyle, newsmaxage, MEDIA_ROOT, FRAME, DAYNAMES, chanstr, dayschedule, enabledchannels,
                       tstofloat, getlen, gettablelen, gettime, getchannel, logogeometry, catset, adtags,
                       WIDE_DEFAULT, videogeometry, widemode, widefilters, langcode, adwindows, inwindow)
 
@@ -1285,7 +1285,12 @@ def _mkpart(inputfile, outputfile, start, end, frames, samples, filters, track, 
             # colour conversion (scale with in_color_matrix/in_range) reads ~64x too
             # dark: the picture almost black. As the CPU decoder's format, they're fine.
             filters = ['format=yuv420p10le'] + filters
-    cmd += ['-ss', f"{start:.3f}", '-i', inputfile]    # exact seek; output starts at `start`
+    # exact seek: output starts at `start` (for .ts/.mpg sources by a trim, as
+    # their fast seek alone can land a few frames off)
+    seek, vtrim, atrim = seekargs(inputfile, start)
+    if vtrim:
+        filters = [vtrim] + filters
+    cmd += seek + ['-i', inputfile]
     scramble = _SCRAMBLE["style"] == "sync"
     if logo:
         # the logo image as a second input, repeated as video at the same rate
@@ -1301,7 +1306,7 @@ def _mkpart(inputfile, outputfile, start, end, frames, samples, filters, track, 
         cmd += ['-map', f'0:a:{track}']
     cmd += [] if scramble else ['-frames:v', str(frames)]     # scrambled: ended by trim in the graph
     cmd += [
-        '-af', f"{upmix}aresample=48000," + (SCRAMBLE_AUDIO + "," if scramble else "")
+        '-af', (atrim + "," if atrim else "") + f"{upmix}aresample=48000," + (SCRAMBLE_AUDIO + "," if scramble else "")
                + f"apad,atrim=end_sample={samples},asetpts=PTS-STARTPTS",
         *VIDEO_ENC[encoder], *SD_COLOR_TAGS,
         '-c:a', 's302m', '-ac', '2', '-strict', '-2',     # PCM: see mkstream
@@ -1507,6 +1512,8 @@ def mkclips(channel, day, timeslot, segtable, reuse=None, logos=None):
                    audio, gain, comp)
             if src and src[1] and os.path.isfile(src[1]) and getscan(src[1]) == "film":
                 key = key + (("film", IVTC_VERSION),)          # film clips are cut again when IVTC changes
+            if src and src[1] and os.path.isfile(src[1]) and seekstart(src[1]) is not None:
+                key = key + (("exactseek", EXACTSEEK_VERSION),)   # .ts/.mpg: cut again with the exact seek
             clipinfo = getclipinfo(seg[1])
             sourcepath = clipinfo[1] if clipinfo else None
             present = bool(sourcepath) and os.path.isfile(sourcepath)

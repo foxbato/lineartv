@@ -2464,8 +2464,12 @@ def _previewcmd(path, pieces, it, encoder):
           "fps=30000/1001,format=yuv420p")
     af = ("pan=stereo|c0=c0|c1=c0," if ch == 1 else "") + "aresample=48000,aformat=channel_layouts=stereo"
     cmd = ["ffmpeg", "-hide_banner", "-v", "error", "-y"]
+    trims = []
     for start, dur in pieces:
-        cmd += ["-ss", f"{max(start, 0):.3f}", "-t", f"{dur:.3f}", "-i", path]
+        # exact to the frame, as on air (a .ts/.mpg recording's fast seek alone can land a few frames off)
+        opts, vtrim, atrim = L.seekargs(path, start, dur)
+        cmd += [o for o in opts if o != "-copyts" or "-copyts" not in cmd] + ["-i", path]
+        trims.append((vtrim + "," if vtrim else "", atrim + "," if atrim else ""))
     gaps = len(pieces) > 1
     if gaps:
         cmd += ["-f", "lavfi", "-t", f"{PREVIEW_GAP}", "-i", "color=c=black:s=640x480:r=30000/1001",
@@ -2476,11 +2480,11 @@ def _previewcmd(path, pieces, it, encoder):
     fc, chain = [], []
     k = len(pieces)
     for i in range(k):
-        fc.append(f"[{i}:v:{vtrack}]{vf}[v{i}]")
+        fc.append(f"[{i}:v:{vtrack}]{trims[i][0]}{vf}[v{i}]")
         if track is None:
             fc.append(f"[{k + (2 if gaps else 0) + i}:a]anull[a{i}]")
         else:
-            fc.append(f"[{i}:a:{track}]{af},apad,atrim=0:{pieces[i][1]:.3f}[a{i}]")
+            fc.append(f"[{i}:a:{track}]{trims[i][1]}{af},apad,atrim=0:{pieces[i][1]:.3f}[a{i}]")
         if i and gaps:
             chain += [f"[g{i}v]", f"[g{i}a]"]
         chain += [f"[v{i}]", f"[a{i}]"]
@@ -2537,7 +2541,9 @@ def makepreview(path, pieces, it, label):
     if it.get("id") and "widemode" not in it:
         it = dict(it, widemode=_locked(L.widemode, it["id"]))
     key = hashlib.md5(repr((path, os.path.getmtime(path), pieces, it["cropw"], it["croph"], it["cropx"],
-                            it["cropy"], it.get("widemode"))).encode()).hexdigest()
+                            it["cropy"], it.get("widemode"),
+                            ("exactseek", L.EXACTSEEK_VERSION) if L.seekstart(path) is not None else None)
+                           ).encode()).hexdigest()
     folder = os.path.join(CFG["datadir"], "previews")
     os.makedirs(folder, exist_ok=True)
     out = os.path.join(folder, key + ".mp4")
