@@ -25,7 +25,8 @@ import subprocess
 import tempfile
 from collections import Counter, defaultdict
 
-CUTS_VERSION = 2              # how cut points are placed: saved scans from another version are made again
+CUTS_VERSION = 3              # how cut points are placed: saved scans from another version are made again
+MIN_BLACK = 0.08              # seconds: black shorter than this only places a cut inside a silence
 STANDARD_LENGTHS = (10, 15, 30, 60, 90, 120)   # seconds; US ad lengths of the era
 LENGTH_TOLERANCE = 1.5        # seconds either side of a standard length that still count as it
 MIN_AD = 4.0                  # shorter pieces are never ads (title cards, gaps)
@@ -65,7 +66,8 @@ def _scan(path, black_th, silence_db, gpu):
     if gpu:
         cmd += ['-hwaccel', 'cuda']
     cmd += ['-i', str(path),
-            '-vf', f'blackdetect=d=0.08:pix_th={black_th}:pic_th=0.98',
+            # d=0: even a black flash of one frame (shorter ones only place cuts inside silences)
+            '-vf', f'blackdetect=d=0:pix_th={black_th}:pic_th=0.98',
             '-af', f'silencedetect=n={silence_db}dB:d=0.12',
             '-f', 'null', '-']
     return subprocess.run(cmd, capture_output=True, text=True)
@@ -79,8 +81,10 @@ def boundaries(path, black_th=0.10, silence_db=-45):
     err = result.stderr
     m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", err)
     duration = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]) if m else 0.0
-    blacks = [(float(a), float(b)) for a, b in
-              re.findall(r"black_start:\s*([\d.]+)\s+black_end:\s*([\d.]+)", err)]
+    found = [(float(a), float(b)) for a, b in
+             re.findall(r"black_start:\s*([\d.]+)\s+black_end:\s*([\d.]+)", err)]
+    blacks = [b for b in found if b[1] - b[0] >= MIN_BLACK]
+    flashes = [b for b in found if b[1] - b[0] < MIN_BLACK]      # a frame or two of black
     s_starts = [float(x) for x in re.findall(r"silence_start:\s*(-?[\d.]+)", err)]
     s_ends = [float(x) for x in re.findall(r"silence_end:\s*([\d.]+)", err)]
     silences = list(zip(s_starts, s_ends + [duration] * (len(s_starts) - len(s_ends))))
@@ -101,6 +105,17 @@ def boundaries(path, black_th=0.10, silence_db=-45):
             cands.append(((bs + be) / 2, STRONG, "black+silence"))
         else:
             cands.append(((bs + be) / 2, WEAK_BLACK, "black"))
+    # a silence with only a black flash in it (too short to count on its own):
+    # a real boundary too, cut on the flash rather than the middle of the silence
+    for i, (ss, se) in enumerate(silences):
+        if i in used_silence:
+            continue
+        inside = [(fs, fe) for fs, fe in flashes if fs < se and ss < fe]
+        if inside:
+            mid = (ss + se) / 2
+            fs, fe = min(inside, key=lambda f: abs((f[0] + f[1]) / 2 - mid))
+            used_silence.add(i)
+            cands.append(((fs + fe) / 2, STRONG, "black+silence"))
     for i, (ss, se) in enumerate(silences):
         if i not in used_silence and se - ss >= 0.2:
             cands.append(((ss + se) / 2, WEAK_SILENCE, "silence"))
