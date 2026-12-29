@@ -23,7 +23,7 @@ from guessit import guessit
 
 from lineartv import (dbquery, dbexec, getmaxid, gettime, get_files_pathlib, getlen, tstofloat, hascat,
                       catset, catlist, adtags, dashvalues, audiopref, describeaudio,
-                      setadwindow, tidyweeks, showcomposite, WIDE_MODES, WIDE_DEFAULT)
+                      setadwindow, tidyweeks, showcomposite, WIDE_MODES, WIDE_DEFAULT, seekargs)
 import adsplit
 
 
@@ -510,9 +510,10 @@ def _refine(path, t, cells, ref, rising):
     """The exact frame where full frame starts (rising) or ends, near t."""
     gw, gh = WIDE_GRID
     lo = max(t - 1.0, 0.0)
-    raw = subprocess.run(['ffmpeg', '-v', 'error', '-ss', f"{lo:.3f}", '-i', str(path), '-t', '2', '-an',
-                          '-vf', f"scale={gw}:{gh}:flags=area,format=gray,showinfo", '-f', 'rawvideo', '-'],
-                         capture_output=True)
+    seek, vtrim, _ = seekargs(path, lo, 2.0)          # exact also in .ts/.mpg recordings
+    raw = subprocess.run(['ffmpeg', '-v', 'error', *seek, '-i', str(path), '-an',
+                          '-vf', (vtrim + "," if vtrim else "") + f"scale={gw}:{gh}:flags=area,format=gray,showinfo",
+                          '-f', 'rawvideo', '-'], capture_output=True)
     times = [float(m) for m in re.findall(r"pts_time:\s*([\d.]+)", raw.stderr.decode(errors="replace"))]
     flags = _wideflags(_frames(raw.stdout), cells, ref)
     for k in range(1, min(len(flags), len(times))):
@@ -750,8 +751,11 @@ def segmentgen(sourcepath, timeslotlen, cutwide=False, crop=None, black=None, in
                 break
             if float(bstart) <= cutafter or not (inside(float(bstart)) and inside(float(bend))):
                 continue
-            cmd = ["ffmpeg", "-hwaccel", "cuda", "-ss", bstart, "-to", bend, "-i", sourcepath,
-                   "-vf", f"{area}blackframe=amount={amount}:threshold={thresh}", "-an", "-f", "null", "-"]
+            # times counted from bstart exactly (a .ts/.mpg recording's fast seek alone is off)
+            seek, vtrim, _ = seekargs(sourcepath, float(bstart), float(bend) - float(bstart))
+            cmd = ["ffmpeg", "-hwaccel", "cuda", *seek, "-i", sourcepath,
+                   "-vf", (vtrim + "," if vtrim else "") + f"{area}blackframe=amount={amount}:threshold={thresh}",
+                   "-an", "-f", "null", "-"]
             result = subprocess.run(cmd, capture_output=True, text=True)
             times = re.findall(r'Parsed_blackframe[^\n]*?\st:([\d.]+)', result.stderr)
             if times:
