@@ -26,7 +26,8 @@ import tempfile
 from collections import Counter, defaultdict
 
 CUTS_VERSION = 3              # how cut points are placed: saved scans from another version are made again
-MIN_BLACK = 0.08              # seconds: black shorter than this only places a cut inside a silence
+MIN_BLACK = 0.08              # seconds: shorter black only places a cut inside a silence (the split's
+                              # "shortest black" setting; 0 = any black frame counts on its own)
 STANDARD_LENGTHS = (10, 15, 30, 60, 90, 120)   # seconds; US ad lengths of the era
 LENGTH_TOLERANCE = 1.5        # seconds either side of a standard length that still count as it
 MIN_AD = 4.0                  # shorter pieces are never ads (title cards, gaps)
@@ -73,8 +74,11 @@ def _scan(path, black_th, silence_db, gpu):
     return subprocess.run(cmd, capture_output=True, text=True)
 
 
-def boundaries(path, black_th=0.10, silence_db=-45):
-    """(duration, [(time, strength, kind)]) for every possible boundary."""
+def boundaries(path, black_th=0.10, silence_db=-45, black_min=None):
+    """(duration, [(time, strength, kind)]) for every possible boundary.
+    black_min: the shortest black (seconds) that counts on its own (default
+    MIN_BLACK); shorter black only places a cut inside a silence."""
+    black_min = MIN_BLACK if black_min is None else max(float(black_min), 0.0)
     result = _scan(path, black_th, silence_db, gpu=True)
     if result.returncode != 0 or "black_start" not in result.stderr and "silence_start" not in result.stderr:
         result = _scan(path, black_th, silence_db, gpu=False)      # no CUDA: decode on the CPU
@@ -83,8 +87,8 @@ def boundaries(path, black_th=0.10, silence_db=-45):
     duration = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]) if m else 0.0
     found = [(float(a), float(b)) for a, b in
              re.findall(r"black_start:\s*([\d.]+)\s+black_end:\s*([\d.]+)", err)]
-    blacks = [b for b in found if b[1] - b[0] >= MIN_BLACK]
-    flashes = [b for b in found if b[1] - b[0] < MIN_BLACK]      # a frame or two of black
+    blacks = [b for b in found if b[1] - b[0] >= black_min - 1e-6]
+    flashes = [b for b in found if b[1] - b[0] < black_min - 1e-6]      # a frame or two of black
     s_starts = [float(x) for x in re.findall(r"silence_start:\s*(-?[\d.]+)", err)]
     s_ends = [float(x) for x in re.findall(r"silence_end:\s*([\d.]+)", err)]
     silences = list(zip(s_starts, s_ends + [duration] * (len(s_starts) - len(s_ends))))

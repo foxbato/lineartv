@@ -2844,11 +2844,12 @@ library for duplicates, and makes a contact sheet. The first run only looks; you
 <label>Category<input name="category" class="s" list="fcats"></label>
 <label>Black threshold<input name="black" class="xs" value="0.10"></label>
 <label>Silence (dB)<input name="silence" class="xs" value="-45"></label>
+<label title="Black at least this long counts as a gap between ads by itself; shorter black still marks the cut when it falls inside a silence. 0 = even a single black frame">Shortest black (s)<input name="blackmin" class="xs" value="0.08"></label>
 <label class="cb"><input type="checkbox" name="flagged"> include odd-length pieces</label>
 <label class="cb"><input type="checkbox" name="nodupes"> skip duplicate check</label>
 <label class="cb"><input type="checkbox" name="tape"> whole recorded tape (shows with commercial breaks)</label>
 <button class="go">Look for ads</button></form>
-<p class="dim small">For VHS try black 0.15 and silence -40. For a whole recorded tape, tick "whole recorded tape":
+<p class="dim small">For VHS try black 0.15 and silence -40. If it misses cuts where the gap between ads is only a flash of black, try shortest black 0.03 (about one frame), or 0 for any black frame. For a whole recorded tape, tick "whole recorded tape":
 the shows are left out, and only ads that sit in a break (two or more in a row) are taken.</p></div>{datalist("fcats", fillercats())}"""
     return layout("Split a compilation", body, "library", r.msg)
 
@@ -2859,9 +2860,12 @@ def post_splitcoms(r):
         back("/splitcoms", False, f"no such file on the server: {path}")
     try:
         black, silence = float(r.f("black") or 0.10), float(r.f("silence") or -45)
+        blackmin = float(r.f("blackmin") or 0.08)
     except ValueError:
         back("/splitcoms", False, "the thresholds must be numbers")
-    args = [path, "--black-th", str(black), "--silence-db", str(silence)]
+    if not 0 <= blackmin <= 5:
+        back("/splitcoms", False, "shortest black: between 0 and 5 seconds")
+    args = [path, "--black-th", str(black), "--silence-db", str(silence), "--black-min", f"{blackmin:g}"]
     if r.f("category").strip():
         args += ["--category", normcats(r.f("category"))]
     if r.has("flagged"):

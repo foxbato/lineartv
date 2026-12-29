@@ -1498,29 +1498,30 @@ def parsepick(text):
     return out
 
 
-def _scanid(path, black_th, silence_db, tape):
+def _scanid(path, black_th, silence_db, tape, black_min=None):
     st = os.stat(path)
     return {"path": os.path.realpath(path), "size": st.st_size, "mtime": int(st.st_mtime),
-            "black": black_th, "silence": silence_db, "tape": bool(tape), "cuts": adsplit.CUTS_VERSION}
+            "black": black_th, "silence": silence_db, "tape": bool(tape), "cuts": adsplit.CUTS_VERSION,
+            "blackmin": adsplit.MIN_BLACK if black_min is None else float(black_min)}
 
 
-def _savepieces(out, path, black_th, silence_db, tape, pieces, strong, breaks, default):
+def _savepieces(out, path, black_th, silence_db, tape, pieces, strong, breaks, default, black_min=None):
     keep = ("start", "end", "length", "flag", "dupe", "cut_in", "cut_out")
-    data = {"scan": _scanid(path, black_th, silence_db, tape), "strong": strong, "breaks": breaks,
+    data = {"scan": _scanid(path, black_th, silence_db, tape, black_min), "strong": strong, "breaks": breaks,
             "pieces": [dict({k: p.get(k) for k in keep}, n=k, fp=p.get("fpenc") or adsplit.fpencode(p.get("fp")),
                             add=p in default) for k, p in enumerate(pieces, 1)]}
     with open(out, "w") as f:
         json.dump(data, f)
 
 
-def _loadpieces(src, path, black_th, silence_db, tape):
+def _loadpieces(src, path, black_th, silence_db, tape, black_min=None):
     """The pieces saved by the look-through run, if they're for this same file and settings."""
     try:
         with open(src) as f:
             data = json.load(f)
     except (OSError, ValueError):
         return None
-    if data.get("scan") != _scanid(path, black_th, silence_db, tape):
+    if data.get("scan") != _scanid(path, black_th, silence_db, tape, black_min):
         print("the saved scan is for another file or other settings (or the file changed): scanning again")
         return None
     pieces = []
@@ -1532,7 +1533,7 @@ def _loadpieces(src, path, black_th, silence_db, tape):
 
 def splitcoms(path, category=None, dryrun=False, include_flagged=False, sheet="auto", dupes=True,
               crop=True, black_th=0.10, silence_db=-45, tape=False, pick=None, savepieces=None, reuse=None,
-              piececats=None):
+              piececats=None, black_min=None):
     """Find the ads in a compilation and add each new one as a commercial
     (a time range in the compilation file, no new files). Flagged pieces
     (odd lengths) and duplicates are left out unless include_flagged.
@@ -1541,14 +1542,14 @@ def splitcoms(path, category=None, dryrun=False, include_flagged=False, sheet="a
     path = str(path).replace("\\", "")
     if not os.path.exists(path):
         raise SystemExit(f"no such file: {path}")
-    loaded = _loadpieces(reuse, path, black_th, silence_db, tape) if reuse else None
+    loaded = _loadpieces(reuse, path, black_th, silence_db, tape, black_min) if reuse else None
     if loaded:
         pieces, strong, breaks = loaded
         dupes = False                     # already checked by the look-through run
         print(f"using the scan from the look-through run ({len(pieces)} pieces)")
     else:
         print(f"scanning {os.path.basename(path)} for black + silence ...", flush=True)
-        duration, cands = adsplit.boundaries(path, black_th, silence_db)
+        duration, cands = adsplit.boundaries(path, black_th, silence_db, black_min)
         if not duration:
             raise SystemExit("couldn't read the file")
         strong = sum(1 for c in cands if c[1] == adsplit.STRONG)
@@ -1627,7 +1628,7 @@ def splitcoms(path, category=None, dryrun=False, include_flagged=False, sheet="a
               + ("" if include_flagged or not flagged else " (flagged ones are added with --include-flagged)")
               + " (or choose them yourself with --pick)")
     if savepieces:
-        _savepieces(savepieces, path, black_th, silence_db, tape, pieces, strong, breaks, default)
+        _savepieces(savepieces, path, black_th, silence_db, tape, pieces, strong, breaks, default, black_min)
 
     if sheet:
         out = sheet if sheet != "auto" else os.path.splitext(os.path.basename(path))[0] + ".contact.jpg"
@@ -2076,6 +2077,9 @@ def main(argv):
                    help="how dark counts as black, 0-1 (default 0.10; try 0.15 for VHS)")
     p.add_argument("--silence-db", type=float, default=-45,
                    help="how quiet counts as silence (default -45; try -40 for hissy tape)")
+    p.add_argument("--black-min", type=float, default=None, metavar="SECONDS",
+                   help="shortest black that counts as a gap on its own (default 0.08; 0 = even one frame). "
+                        "Shorter black still places a cut when it's inside a silence")
     p.add_argument("--pick", metavar="LIST",
                    help="add exactly these pieces from the table, e.g. 3,5,17-20 (flagged ones too)")
     p.add_argument("--save-pieces", metavar="FILE", help=argparse.SUPPRESS)   # for the web interface
@@ -2123,7 +2127,7 @@ def main(argv):
         splitcoms(a.file, a.category, a.dry_run, a.include_flagged,
                   None if a.no_sheet else a.sheet, not a.no_dupes, not a.no_crop, a.black_th, a.silence_db,
                   a.tape, parsepick(a.pick) if a.pick is not None else None, a.save_pieces, a.reuse,
-                  parsecats(a.cat, a.cat_file))
+                  parsecats(a.cat, a.cat_file), a.black_min)
         return 0
     if a.cmd == "fingerprint":
         fingerprintall(a.force)
