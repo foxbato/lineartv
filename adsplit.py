@@ -25,6 +25,7 @@ import subprocess
 import tempfile
 from collections import Counter, defaultdict
 
+CUTS_VERSION = 2              # how cut points are placed: saved scans from another version are made again
 STANDARD_LENGTHS = (10, 15, 30, 60, 90, 120)   # seconds; US ad lengths of the era
 LENGTH_TOLERANCE = 1.5        # seconds either side of a standard length that still count as it
 MIN_AD = 4.0                  # shorter pieces are never ads (title cards, gaps)
@@ -90,9 +91,14 @@ def boundaries(path, black_th=0.10, silence_db=-45):
         overlap = [(max(bs, ss), min(be, se), i) for i, (ss, se) in enumerate(silences)
                    if ss < be and bs < se]
         if overlap:
+            # black and silent together: a real boundary. The cut goes in the
+            # middle of the black, not of the overlap: when the sound runs a
+            # little behind the picture (common in recordings), the overlap is
+            # a sliver at the black's very edge, and a cut there leaves no black
+            # at the start of the next ad (or the end of this one)
             a, b, i = max(overlap, key=lambda o: o[1] - o[0])
             used_silence.add(i)
-            cands.append(((a + b) / 2, STRONG, "black+silence"))
+            cands.append(((bs + be) / 2, STRONG, "black+silence"))
         else:
             cands.append(((bs + be) / 2, WEAK_BLACK, "black"))
     for i, (ss, se) in enumerate(silences):

@@ -1501,7 +1501,7 @@ def parsepick(text):
 def _scanid(path, black_th, silence_db, tape):
     st = os.stat(path)
     return {"path": os.path.realpath(path), "size": st.st_size, "mtime": int(st.st_mtime),
-            "black": black_th, "silence": silence_db, "tape": bool(tape)}
+            "black": black_th, "silence": silence_db, "tape": bool(tape), "cuts": adsplit.CUTS_VERSION}
 
 
 def _savepieces(out, path, black_th, silence_db, tape, pieces, strong, breaks, default):
