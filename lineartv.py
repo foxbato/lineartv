@@ -267,7 +267,7 @@ _GEOM = {}
 # nearby keyframe; in other containers it's exact. For those files the cut
 # seeks a little early and trims to the exact frame by the file's own timestamps.
 EXACTSEEK_PAD = 5.0      # seconds before the cut to seek to
-EXACTSEEK_VERSION = 1    # in the clip cache key of such files (cut again when this changes)
+EXACTSEEK_VERSION = 2    # in the clip cache key of such files (cut again when this changes)
 _SEEKINFO = {}
 
 
@@ -306,10 +306,13 @@ def seekargs(path, start, length=None):
         return opts, "", ""
     pre = max(start - EXACTSEEK_PAD, 0.0)
     at = st + start
-    dur = f":duration={length:.6f}" if length is not None else ""
+    # the end is a time too (not a duration, which trim counts from the first
+    # frame it keeps, up to a frame after the cut: the next piece's first frame
+    # would get in), and time 0 is the cut itself, as with an ordinary exact seek
+    end = f":end={at + length:.6f}" if length is not None else ""
     opts = ["-copyts", "-ss", f"{pre:.3f}"] + (["-t", f"{length + start - pre + 1:.3f}"] if length is not None else [])
-    return (opts, f"trim=start={at:.6f}{dur},setpts=PTS-STARTPTS",
-            f"atrim=start={at:.6f}{dur},asetpts=PTS-STARTPTS")
+    return (opts, f"trim=start={at:.6f}{end},setpts=PTS-{at:.6f}/TB",
+            f"atrim=start={at:.6f}{end},asetpts=PTS-{at:.6f}/TB")
 
 
 def videogeometry(path):
