@@ -25,7 +25,7 @@ import subprocess
 import tempfile
 from collections import Counter, defaultdict
 
-CUTS_VERSION = 3              # how cut points are placed: saved scans from another version are made again
+CUTS_VERSION = 4              # how cut points are placed: saved scans from another version are made again
 MIN_BLACK = 0.08              # seconds: shorter black only places a cut inside a silence (the split's
                               # "shortest black" setting; 0 = any black frame counts on its own)
 STANDARD_LENGTHS = (10, 15, 30, 60, 90, 120)   # seconds; US ad lengths of the era
@@ -106,9 +106,9 @@ def boundaries(path, black_th=0.10, silence_db=-45, black_min=None):
             # at the start of the next ad (or the end of this one)
             a, b, i = max(overlap, key=lambda o: o[1] - o[0])
             used_silence.add(i)
-            cands.append(((bs + be) / 2, STRONG, "black+silence"))
+            cands.append(((bs + be) / 2, STRONG, "black+silence", bs, be))
         else:
-            cands.append(((bs + be) / 2, WEAK_BLACK, "black"))
+            cands.append(((bs + be) / 2, WEAK_BLACK, "black", bs, be))
     # a silence with only a black flash in it (too short to count on its own):
     # a real boundary too, cut on the flash rather than the middle of the silence
     for i, (ss, se) in enumerate(silences):
@@ -119,10 +119,10 @@ def boundaries(path, black_th=0.10, silence_db=-45, black_min=None):
             mid = (ss + se) / 2
             fs, fe = min(inside, key=lambda f: abs((f[0] + f[1]) / 2 - mid))
             used_silence.add(i)
-            cands.append(((fs + fe) / 2, STRONG, "black+silence"))
+            cands.append(((fs + fe) / 2, STRONG, "black+silence", fs, fe))
     for i, (ss, se) in enumerate(silences):
         if i not in used_silence and se - ss >= 0.2:
-            cands.append(((ss + se) / 2, WEAK_SILENCE, "silence"))
+            cands.append(((ss + se) / 2, WEAK_SILENCE, "silence", ss, se))
 
     # merge candidates closer than 0.3 s, keeping the strongest
     cands.sort()
@@ -176,7 +176,8 @@ def planads(duration, cands, tape=False):
     ads. Returns [{start, end, length, std, flag, cut_in, cut_out}].
     tape: the file is a whole recorded tape (programmes with breaks), not a
     compilation of ads; long pieces are programmes and cost a flat amount."""
-    points = [(0.0, 0.0, "start")] + cands + [(duration, 0.0, "end")]
+    points = [(0.0, 0.0, "start", 0.0, 0.0)] + [tuple(c) + (c[0], c[0]) * (len(c) < 5) for c in cands] \
+        + [(duration, 0.0, "end", duration, duration)]
     n = len(points)
     best = [float("inf")] * n
     prev = [None] * n
@@ -193,13 +194,47 @@ def planads(duration, cands, tape=False):
         path.append(j)
         j = prev[j]
     path.reverse()
+    at = slide(points, path, tape)
     pieces = []
     for a, b in zip(path, path[1:]):
-        start, end = points[a][0], points[b][0]
+        start, end = at[a], at[b]
         _, std, flag = _piececost(end - start, tape)
         pieces.append({"start": round(start, 3), "end": round(end, 3), "length": round(end - start, 3),
                        "std": std, "flag": flag, "cut_in": points[a][2], "cut_out": points[b][2]})
     return pieces
+
+
+SLIDE_STEP = 1001 / 30000      # cuts slide a frame at a time
+SLIDE_GAIN = 0.1              # ...and only when the pieces either side come out this much closer to standard
+
+
+def _offby(length):
+    """How far a piece is from the nearest standard length (seconds)."""
+    return min(abs(length - s) for s in STANDARD_LENGTHS)
+
+
+def slide(points, path, tape=False):
+    """Where each chosen cut goes within its black (or silence): the middle,
+    unless a point elsewhere in it brings the pieces either side closer to
+    standard lengths (an ad that opens or closes with a second of black: the
+    cut belongs at the black's edge, not in its middle). {point index: time}."""
+    at = {i: points[i][0] for i in path}
+    for _ in range(2):                         # neighbours move too: a second pass settles it
+        for k in range(1, len(path) - 1):
+            i, before, after = path[k], at[path[k - 1]], at[path[k + 1]]
+            lo, hi = points[i][3], points[i][4]
+            if hi - lo < 2 * SLIDE_STEP:
+                continue
+            mid = points[i][0]
+            score = lambda t: _offby(t - before) + _offby(after - t)
+            best, bt = score(mid), mid
+            n = int((hi - lo) / SLIDE_STEP)
+            for step in range(n + 1):
+                t = lo + step * SLIDE_STEP
+                if score(t) < best - 1e-9:
+                    best, bt = score(t), t
+            at[i] = bt if score(mid) - best >= SLIDE_GAIN else mid
+    return at
 
 
 def _runs(pieces):
