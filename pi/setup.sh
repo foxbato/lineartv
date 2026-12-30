@@ -309,7 +309,7 @@ install -d -m 755 /etc/systemd/logind.conf.d
 printf '[Login]\nHandlePowerKey=ignore\nHandlePowerKeyLongPress=ignore\nHandleSuspendKey=ignore\n' \
     > /etc/systemd/logind.conf.d/tvchannel.conf
 install -m 755 "$HERE/tvremote.py" /usr/local/bin/tvremote.py
-ln -sf /usr/local/bin/tvremote.py /usr/local/bin/tvtune         # sudo tvtune 12 | up | down
+ln -sf /usr/local/bin/tvremote.py /usr/local/bin/tvtune         # sudo tvtune 12 | up | down | bars [off]
 install -m 644 "$HERE/tvdisplay.py" /usr/local/bin/tvdisplay.py
 install -m 644 "$HERE/tvremote.service" /etc/systemd/system/tvremote.service
 for g in input gpio i2c spi; do

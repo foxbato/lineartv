@@ -72,6 +72,9 @@ local function blackscreen()
 end
 
 local function load(what)
+    if what ~= "test" and showing == "test" then
+        setstatus("ok")         -- the test pattern is over
+    end
     showing = what
     if what == "stream" then
         loadedat, lastpos, movedat = mp.get_time(), nil, nil
@@ -173,6 +176,23 @@ mp.register_script_message("tvchannel-standby", function(state)
         load("off")
     elseif state == "off" and showing == "off" then
         mp.msg.warn("tvchannel: on again")
+        load("stream")
+    end
+end)
+
+-- colour bars as a test pattern: they stay up (no switching back to the
+-- channel) until turned off, or the channel is changed. tvremote's display
+-- reads bArS meanwhile (the status file says "test")
+mp.register_script_message("tvchannel-test", function(state)
+    if state == "toggle" or not state or state == "" then
+        state = (showing == "test") and "off" or "on"
+    end
+    if state == "on" and showing ~= "test" then
+        mp.msg.warn("tvchannel: colour bars (test pattern)")
+        load("test")
+        setstatus("test")
+    elseif state == "off" and showing == "test" then
+        mp.msg.warn("tvchannel: test pattern off")
         load("stream")
     end
 end)

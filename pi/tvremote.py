@@ -33,7 +33,7 @@ CONF_PATHS = ("/boot/firmware/tvchannel.conf", "/boot/tvchannel.conf")
 KEYS_PATHS = ("/boot/firmware/tvremote.keys", "/boot/tvremote.keys")
 STATE = "/var/lib/tvremote/channel"          # last channel, read by tvchannel.sh at start
 MPV_SOCKET = "/run/tvchannel/mpv.sock"
-STATUS = "/run/tvchannel/status"             # "err" while the server can't be reached (tvchannel.lua)
+STATUS = "/run/tvchannel/status"             # "err": the server can't be reached; "test": colour bars (tvchannel.lua)
 DIGIT_WAIT = 2.0       # seconds after the last digit before tuning
 MAX_DIGITS = 3
 OSD_SECS = 3.0
@@ -42,11 +42,12 @@ REPEAT_GAP = 0.25      # an IR code again within this is the button still held, 
 HOLD_REPEAT = 0.5      # CH+/CH- held this long starts repeating
 
 ACTIONS = ("1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "chup", "chdown", "ok", "last", "info", "power",
-           "diag")
+           "diag", "bars")
 LEARN_NAMES = {"chup": "CH+ (channel up)", "chdown": "CH- (channel down)", "ok": "OK / Enter",
                "last": "LAST / Recall (previous channel)", "info": "INFO / Display",
                "power": "POWER (standby: picture and display off)",
-               "diag": "DIAG / Setup (the box's IP address etc. on the display)"}
+               "diag": "DIAG / Setup (the box's IP address etc. on the display)",
+               "bars": "BARS (colour bars test pattern; press again for the channel)"}
 
 # keys the kernel or a keyboard already reports
 KEYMAP = {**{f"KEY_{d}": d for d in "0123456789"}, **{f"KEY_NUMERIC_{d}": d for d in "0123456789"},
@@ -273,6 +274,7 @@ class Tuner:
         self.saved = current
         self.display = display                # a 7-segment display (tvdisplay), or None
         self.err = False                      # the server can't be reached: the display reads Err
+        self.test = False                     # the colour bars test pattern is up: the display reads bArS
         self.pressed_at = None                # last button press (Err waits until its number has shown)
         self.shown = None
         self.diaginfo = diag or (lambda: [])   # DIAG's pages: [(display text, on-screen text, seconds)]
@@ -334,6 +336,20 @@ class Tuner:
             self.err = err
             self.tick(now)
 
+    def settest(self, test, now):
+        """The player says the colour bars test pattern is (or isn't) up."""
+        if test != self.test:
+            self.test = test
+            self.tick(now)
+
+    def setstatus(self, status, now):
+        """The player's status ("err", "test" or "ok"): both at once, so the
+        display goes straight from one to the other."""
+        err, test = status == "err", status == "test"
+        if (err, test) != (self.err, self.test):
+            self.err, self.test = err, test
+            self.tick(now)
+
     def showdiag(self, now):
         """The next DIAG page, or back to the channel after the last."""
         if not self.diag:
@@ -367,6 +383,12 @@ class Tuner:
             self.power(self.standby, now)
             return
         if self.standby:                      # only POWER does anything in standby
+            return
+        if action == "bars":                  # the player switches; the display follows its status
+            self.digits = ""
+            self.restore_at = None
+            self.pressed_at = None
+            self.send(["script-message", "tvchannel-test", "toggle"])
             return
         if action.isdigit():
             if len(self.digits) >= MAX_DIGITS:
@@ -412,12 +434,14 @@ class Tuner:
         if self.restore_at is not None and now >= self.restore_at and not self.digits:
             self.restore_at = None
             self.showdisplay(str(self.current))
-        # Err while the server can't be reached, once a pressed button's number has had its time
+        # bArS while the test pattern is up, Err while the server can't be reached,
+        # once a pressed button's number has had its time
         if not self.standby and not self.digits and self.restore_at is None:
             settled = self.pressed_at is None or now - self.pressed_at >= OSD_SECS
-            if self.err and settled and self.shown != "Err":
-                self.showdisplay("Err")
-            elif not self.err and self.shown == "Err":
+            want = "bArS" if self.test else "Err" if self.err else None
+            if want and settled and self.shown != want:
+                self.showdisplay(want)
+            elif not want and self.shown in ("Err", "bArS"):
                 self.showdisplay(str(self.current))
         if self.current != self.saved and now - self.tuned_at >= SAVE_AFTER:
             self.save(self.current)
@@ -504,12 +528,13 @@ def mpvsender(path=MPV_SOCKET):
 
 
 def readstatus():
-    """True if the player says the server can't be reached."""
+    """What the player says: "err" (the server can't be reached), "test"
+    (colour bars test pattern) or "ok"."""
     try:
         with open(STATUS) as f:
-            return f.read().strip() == "err"
+            return f.read().strip() or "ok"
     except OSError:
-        return False
+        return "ok"
 
 
 def _statestamp():
@@ -628,9 +653,26 @@ def learn(evdev):
 def tvtune(argv):
     """tvtune N | up | down: change channel from the command line. Goes the
     remote's way (mpv's socket): the number shows on screen, the channel is
-    remembered for the next start, and a running tvremote picks it up."""
+    remembered for the next start, and a running tvremote picks it up.
+    tvtune bars [off]: colour bars (a test pattern) until 'tvtune bars off'
+    or a channel change."""
+    if argv[:1] == ["bars"] and len(argv) <= 2 and argv[1:] in ([], ["on"], ["off"]):
+        state = argv[1] if len(argv) > 1 else "on"
+        try:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.connect(MPV_SOCKET)
+            sock.sendall((json.dumps({"command": ["script-message", "tvchannel-test", state]}) + "\n").encode())
+            sock.close()
+        except PermissionError:
+            print("tvtune: no permission for the player's socket: run it with sudo", file=sys.stderr)
+            return 1
+        except OSError as ex:
+            print(f"tvtune: can't reach the player (sudo systemctl status tvchannel): {ex}", file=sys.stderr)
+            return 1
+        print("tvtune: colour bars" if state == "on" else "tvtune: back to the channel")
+        return 0
     if len(argv) != 1 or argv[0] in ("-h", "--help"):
-        print("usage: tvtune CHANNEL | up | down", file=sys.stderr)
+        print("usage: tvtune CHANNEL | up | down | bars [off]", file=sys.stderr)
         return 2
     conf = readconf()
     if not conf.get("SERVER") and not mapped(conf):
@@ -727,7 +769,7 @@ def main(argv):
         action = presses.tick(now)
         if action:
             tuner.press(action, now)
-        tuner.seterr(readstatus(), now)
+        tuner.setstatus(readstatus(), now)
         tuner.tick(now)
         stamp = _statestamp()
         if stamp != seen:                     # tvtune changed channel: follow it
