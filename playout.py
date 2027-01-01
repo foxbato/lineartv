@@ -3596,6 +3596,9 @@ def _loopplan(channel):
     return loopts, got[1]
 
 
+TS_START = 3600.0     # seconds: where each stream's timestamps start (see streamchannel)
+
+
 def streamchannel(channel, dest=None, stop=None):
     """Play a channel's day files live, in step with the system clock.
 
@@ -3631,7 +3634,12 @@ def streamchannel(channel, dest=None, stop=None):
     # A run that is killed or crashes has already sent up to ~0.4s ahead of
     # real time, so after an abnormal end the next run's timeline starts a
     # little later to avoid overlapping (going backwards) on the clients.
-    tsmargin = 0.0
+    # The timeline starts at TS_START, not 0: a player's demuxer (ffmpeg's, in
+    # mpv) follows the 33-bit wrap of MPEG-TS timestamps (every 26.5 hours)
+    # only if the first timestamp it saw was more than 60 s in; a box that
+    # reconnected in the first minute after a restart would otherwise stall
+    # when the wrap came.
+    tsmargin = TS_START
     donenews = set()                         # (day file, slot start)s already dealt with
 
     while not stop.is_set():
