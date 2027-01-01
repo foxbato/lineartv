@@ -148,6 +148,7 @@ SQLITE_COLUMNS["content"] += [("adcats", "TEXT COLLATE NOCASE"), ("opid", "INTEG
                               ("wide", "TEXT")]
 SQLITE_COLUMNS["shows"].append(("wide", "TEXT"))
 SQLITE_COLUMNS["shows"].append(("firstbreak", "INTEGER"))      # autogen: no break before this (seconds)
+SQLITE_COLUMNS["shows"].append(("perslot", "INTEGER"))         # episodes aired together in each slot (NULL = 1)
 for _t in ("channels", "shows", "content"):          # audio language / track choice
     SQLITE_COLUMNS[_t].append(("audiolang", "TEXT"))
 # loudness: measured per file (JSON, see playout.loudnessof), a manual

@@ -1295,10 +1295,11 @@ def removecontent(ids, what):
 
 def page_show(r, sid):
     s = db("SELECT id, title, category, timeslotlen, serial, seasonlock, adcats, cutwide, opid, edid, opplace, edplace, "
-           "wide, blacklevel, audiolang, firstbreak, composite FROM shows WHERE id = %s", (int(sid),))
+           "wide, blacklevel, audiolang, firstbreak, composite, perslot FROM shows WHERE id = %s", (int(sid),))
     if not s:
         raise NotFound()
-    sid, title, cat, slot, serial, lock, ads, cutwide, opid, edid, opplace, edplace, wide, black, alang, first, comp = s[0]
+    sid, title, cat, slot, serial, lock, ads, cutwide, opid, edid, opplace, edplace, wide, black, alang, first, comp, \
+        perslot = s[0]
     compopts = [("", "the channel's")] + [(k, v.split(" (")[0]) for k, v in L.COMPOSITE_LEVELS.items()]
     compsel = ('<select name="composite">' + "".join(
         f'<option value="{k}"{" selected" if (comp or "") == k else ""}>{e(v)}</option>' for k, v in compopts)
@@ -1337,6 +1338,7 @@ def page_show(r, sid):
 <div class="panel"><form method="post" action="/show/{sid}/edit" class="row">
 <label>Title<input name="title" class="l" value="{e(title)}" required></label>
 <label>Slot (minutes)<input name="slot" class="xs" value="{(slot or 0) // 60}"></label>
+<label title="For short shows: how many episodes air back to back in each slot, e.g. 2 for 11-minute episodes in a 30-minute slot. They're built as one slot, with a commercial break between them (and any breaks inside them); the show's OP plays before the first and its ED after the last. The guide lists each at its share of the slot (:00 and :15). Takes effect when the schedule is generated.">Episodes per slot<input name="perslot" class="xs" value="{perslot or 1}"></label>
 <label>Categories<input name="category" class="m" list="cats" value="{e(cat)}" placeholder="e.g. kids, cartoon"></label>
 <label>Ad categories<input name="adcats" class="m" list="fcats" value="{e(ads)}" placeholder="any, or e.g. kids, -beer"></label>
 <label class="cb"><input type="checkbox" name="serial" {'checked' if serial == 1 else ''}> air in order</label>
@@ -1400,21 +1402,27 @@ def post_show(r, sid, action):
             opid, edid = formclip(r, "opid", "op", False), formclip(r, "edid", "ed", False)
             alang = formaudio(r)
             first = A.firstbreakval(r.f("firstbreak"))
+            perslot = S.perslotval(r.f("perslot")) if "perslot" in r.form else None
             try:
                 comp = L.showcomposite(r.f("composite"))
             except ValueError as ex:
                 raise SystemExit(str(ex))
         except SystemExit as ex:
             back(url, False, str(ex))
+        oldslot = (db("SELECT timeslotlen FROM shows WHERE id = %s", (sid,)) or [[None]])[0][0]
         opplace = r.f("opplace") if r.f("opplace") in OP_PLACES else "before"
         edplace = r.f("edplace") if r.f("edplace") in ED_PLACES else "after"
         dbx("UPDATE shows SET title = %s, timeslotlen = %s, category = %s, serial = %s, seasonlock = %s, adcats = %s, "
             "cutwide = %s, opid = %s, edid = %s, opplace = %s, edplace = %s, wide = %s, blacklevel = %s, "
-            "audiolang = %s, firstbreak = %s, composite = %s WHERE id = %s",
+            "audiolang = %s, firstbreak = %s, composite = %s, perslot = %s WHERE id = %s",
             (r.f("title").strip(), slot, normcats(r.f("category")), 1 if r.has("serial") else 0,
              1 if r.has("seasonlock") else 0, adcatsval(r.f("adcats")), 1 if r.has("cutwide") else 0,
              opid, edid, opplace, edplace, formwide(r),
-             None if formblack(r) in (None, A.BLACK_DEFAULT) else formblack(r), alang, first, comp, sid))
+             None if formblack(r) in (None, A.BLACK_DEFAULT) else formblack(r), alang, first, comp, perslot, sid))
+        if oldslot and slot != oldslot:
+            # its episodes at the old slot length move with it (the schedule picks episodes by slot length)
+            dbx("UPDATE content SET timeslotlen = %s WHERE showid = %s AND type = 'show' AND timeslotlen = %s",
+                        (slot, sid, oldslot))
         note = _locked(themewarn, sid) if opid or edid else ""
         back(url, True, "Saved." + ("\n" + note if note else ""))
     if action == "autogen":

@@ -170,6 +170,29 @@ def _yearpos(week, day):
     return (int(week) - 1) * 7 + (DAYNAMES.index(d) if d in DAYNAMES else 0)
 
 
+PERSLOT_MAX = 4
+
+
+def slotshare(slot, perslot):
+    """(episodes, seconds each is listed for) in one slot of a show: its
+    episodes per slot (None = 1), each listed at a whole-minute share (the
+    last one takes what's left)."""
+    n = max(1, min(int(perslot or 1), PERSLOT_MAX))
+    step = (int(slot) // n) // 60 * 60
+    return (n, step) if n > 1 and step >= 60 else (1, int(slot))
+
+
+def perslotval(value):
+    """Episodes per slot from what was typed: None for one ('', 1), else 2-4.
+    SystemExit if it isn't."""
+    v = str(value).strip() if value is not None else ""
+    if v in ("", "0", "1"):
+        return None
+    if not v.isdigit() or not 2 <= int(v) <= PERSLOT_MAX:
+        raise SystemExit(f"episodes per slot: 1 to {PERSLOT_MAX}, not {value!r}")
+    return int(v)
+
+
 def anyepisode(ch, date, time, showid, skip=None):
     """The episode of a show to put in a slot when no particular one is
     asked for. A serial show gets the episode after the one it aired last
@@ -235,14 +258,22 @@ def schedit(cmd, ch, date, time, contentid=None, newtime=None, newdate=None, oth
               f"{f['episodetitle'] or ''} (#{contentid})".rstrip())
     if cmd == "replace":
         r = rowat(ch, date, time)
-        setfields(r["id"], contentfields(contentid))
+        f = contentfields(contentid)
+        was = rowshow(r)
+        if f.get("showid") is not None and f["showid"] == was and r.get("length") and r["length"] < f["length"]:
+            f["length"] = r["length"]        # another episode in its share of a slot (e.g. :15-:30)
+        setfields(r["id"], f)
+        if showid is not None and was != int(showid):
+            fillshare(ch, date, r["start"], showid, r["id"])
     elif cmd == "add":
         start = hmtosec(time)
         if start >= 86400:
             raise SystemExit("a slot can't start at 24:00")
         if any(r["start"] == start for r in dayschedule(ch, date)):
             raise SystemExit(f"something already starts at {time}; use replace instead")
-        addsched(ch, date, start, contentfields(contentid), "added")
+        rid = addsched(ch, date, start, contentfields(contentid), "added")
+        if showid is not None:
+            fillshare(ch, date, start, showid, rid)
     elif cmd == "remove":
         r = rowat(ch, date, time)
         dbexec("DELETE FROM schedule WHERE id = %s", (r["id"],))
@@ -272,6 +303,40 @@ def schedit(cmd, ch, date, time, contentid=None, newtime=None, newdate=None, oth
     else:
         raise SystemExit(f"unknown edit {cmd!r}")
     return sorted(set(touched))
+
+
+def rowshow(r):
+    """The show id of a schedule row's episode (None for anything else)."""
+    if not r.get("contentid"):
+        return None
+    row = dbquery("SELECT showid FROM content WHERE id = %s AND type = 'show'", (r["contentid"],))
+    return row[0][0] if row else None
+
+
+def fillshare(ch, date, start, showid, rowid):
+    """After a show with several episodes per slot was put in a slot by hand
+    (replace/add with a show): list the first at its share of the slot and
+    add the others after it, each an episode picked as anyepisode does,
+    where nothing else starts in the slot."""
+    sh = dbquery("SELECT timeslotlen, perslot FROM shows WHERE id = %s", (int(showid),))
+    if not sh or not sh[0][0]:
+        return
+    n, step = slotshare(sh[0][0], sh[0][1])
+    if n < 2:
+        return
+    taken = {r["start"] for r in dayschedule(ch, date) if r["id"] != rowid}
+    if any(start < t < start + int(sh[0][0]) for t in taken):
+        print(f"note: something else already airs within this {int(sh[0][0]) // 60}-minute slot, so only one "
+              f"episode was put in it")
+        return
+    dbexec("UPDATE schedule SET length = %s WHERE id = %s", (step, rowid))
+    for k in range(1, n):
+        t = start + step * k
+        cid = anyepisode(ch, date, f"{t // 3600:02d}:{(t % 3600) // 60:02d}", showid)
+        f = dict(contentfields(cid), length=step if k < n - 1 else int(sh[0][0]) - step * k)
+        addsched(ch, date, t, f, "added")
+        print(f"and {f['showtitle']} S{(f['seasonid'] or 0):02d}E{(f['episodeid'] or 0):02d} "
+              f"{f['episodetitle'] or ''} (#{cid}) at {t // 3600:02d}:{(t % 3600) // 60:02d}".rstrip())
 
 
 # ---------------------------------------------------------------------------
@@ -817,18 +882,22 @@ def _mkschedule(channel, weeks):
 
     # Hand out episodes in airing order, so each show plays its episodes in
     # sequence across the days, and a show in two slots on one day gets two
-    # different episodes.
+    # different episodes. A show with several episodes per slot gets that
+    # many in a row, each listed at its share of the slot (e.g. :00 and :15).
+    perslot = {r[0]: r[1] for r in dbquery("SELECT id, perslot FROM shows")}
     for week in weeks:
         for day in DAYNAMES:
             for wks, dys, start, show, category in sorted(
                     (x for x in layout if week in x[0] and day in x[1]), key=lambda x: x[2]):
                 eps = episodes[show[0]]
-                ep = eps[0][eps[1] % len(eps[0])]
-                eps[1] += 1
-                fields = {"type": "show", "contentid": ep[0], "showid": show[0], "seasonid": ep[2],
-                          "episodeid": ep[3], "showtitle": show[1], "episodetitle": ep[5],
-                          "episodedes": ep[6], "length": int(show[2])}
-                addsched(channel, week, start, fields, category, day=day)
+                n, step = slotshare(int(show[2]), perslot.get(show[0]))
+                for k in range(n):
+                    ep = eps[0][eps[1] % len(eps[0])]
+                    eps[1] += 1
+                    fields = {"type": "show", "contentid": ep[0], "showid": show[0], "seasonid": ep[2],
+                              "episodeid": ep[3], "showtitle": show[1], "episodetitle": ep[5],
+                              "episodedes": ep[6], "length": step if k < n - 1 else int(show[2]) - step * k}
+                    addsched(channel, week, start + step * k, fields, category, day=day)
     print(f"generate: channel {channel}, weeks {weekranges(weeks)} done")
     return True
 

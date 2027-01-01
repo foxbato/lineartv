@@ -2686,6 +2686,41 @@ def picklogo(segtable, secs, rnd):
 _ROWINFO = {}          # this build's schedule rows by start: {"id", "length"} (music slots have no content)
 
 
+# Shows with several episodes per slot (shows.perslot): the episodes listed
+# in one of their slots are built as one slot, back to back with a break
+# between them (and the show's OP before the first, its ED after the last).
+# start -> {"slot": seconds, "members": [(start, contentid, title)], "showid"}
+_PAIRS = {}
+_PAIRMEMBERS = set()          # starts of the 2nd, 3rd... episodes (built with the first)
+
+
+def findpairs(items):
+    """Fill _PAIRS/_PAIRMEMBERS from a day's items (see getdayschedule)."""
+    _PAIRS.clear()
+    _PAIRMEMBERS.clear()
+    cids = {x[2] for x in items if x[1] == "show" and x[2]}
+    if not cids:
+        return
+    info = {r[0]: (r[1], r[2], r[3]) for r in dbquery(
+        "SELECT c.id, s.id, s.perslot, s.timeslotlen FROM content c JOIN shows s ON s.id = c.showid "
+        "WHERE c.type = 'show' AND c.id IN (" + ", ".join(["%s"] * len(cids)) + ")", tuple(cids))}
+    for k, (start, stype, cid, title, _) in enumerate(items):
+        if stype != "show" or start in _PAIRMEMBERS or cid not in info:
+            continue
+        sid, n, slot = info[cid]
+        if not n or n < 2 or not slot:
+            continue
+        members = []
+        for s2, t2, c2, title2, _ in items[k + 1:]:
+            if s2 >= start + int(slot) or len(members) >= n - 1:
+                break
+            if t2 != "show" or info.get(c2, (None,))[0] != sid:
+                break
+            members.append((s2, c2, title2))
+        _PAIRS[start] = {"slot": int(slot), "members": members, "showid": sid}
+        _PAIRMEMBERS.update(m[0] for m in members)
+
+
 def getdayschedule(channel, date):
     """What airs on a date, in time order: (start seconds, type, contentid,
     title, plan block category)."""
@@ -2843,6 +2878,7 @@ def _buildday1(channel, date):
     # built as commercials (played when there's no newscast) and listed in
     # DAY.news.json for the streamer, which plays the newest newscast there.
     musicstart(channel, date)
+    findpairs(items)
     news, reserve = newsslots_for(blocks, day, seasonname, items)
     items = sorted(items + [(t, "news", None, f"news ({n}s)", None) for t, n in news], key=lambda x: x[0])
     nonews = set()                                     # slots dropped: the show before had no room
@@ -2854,6 +2890,8 @@ def _buildday1(channel, date):
             continue
         if stype == "news" and start in nonews:
             continue                                   # dropped: the next item's filler covers its time
+        if start in _PAIRMEMBERS:
+            continue                                   # built with its slot's first episode
         gap = start - pos
         if gap < -FRAME:
             print(f"buildday: WARNING: running {-gap:.1f}s late before {title}")
@@ -2956,41 +2994,57 @@ def _buildday1(channel, date):
         if contentid is None:
             print(f"buildday: WARNING: {title} has no contentid, skipped")
             continue
-        segtable = loadshow(contentid)
+        pair = _PAIRS.get(start)
+        slotsec = pair["slot"] if pair else gettimeslotlen(contentid)
+        segtable = []
+        eps = [(contentid, title)] + [(c, t) for _, c, t in (pair["members"] if pair else [])]
+        for cid, etitle in eps:
+            part = loadshow(cid)
+            if not part:
+                print(f"buildday: WARNING: {etitle} (content {cid}) has no segments, skipped")
+                continue
+            src = getclipinfo(cid)
+            if not src or not src[1] or not os.path.isfile(src[1]):
+                print(f"buildday: ERROR: {etitle} (content {cid}): its file is missing "
+                      f"({src[1] if src else '?'}); skipped, its slot gets filler")
+                continue
+            segtable.extend(part)
         if not segtable:
-            print(f"buildday: WARNING: {title} (content {contentid}) has no segments, skipped")
             continue
-        src = getclipinfo(contentid)
-        if not src or not src[1] or not os.path.isfile(src[1]):
-            print(f"buildday: ERROR: {title} (content {contentid}): its file is missing "
-                  f"({src[1] if src else '?'}); skipped, its slot gets filler")
-            continue
+        if pair:
+            title = title + "".join(f" + {t.split(' - ', 1)[-1]}" for _, t in eps[1:])
+            if len(eps) < 2:
+                print(f"buildday: WARNING: {title}: its show airs {len(pair['members']) + 1} episode(s) in its "
+                      f"{slotsec // 60}-minute slot, the schedule has only this one here")
+            if gettablelen(segtable) > slotsec + FRAME:
+                print(f"buildday: WARNING: {title}: the episodes are {fmtsecs(gettablelen(segtable))} together, "
+                      f"longer than their {slotsec // 60}-minute slot (the day runs late)")
         tally = {}
         if stype == "infomercial":
             # one piece: no breaks between its parts, only at the end of its slot
             segtable[:-1] = [s[:3] + ["join"] for s in segtable[:-1]]
         tags = combinetags(contentadcats(contentid), blockadcats(blocks, day, seasonname, start))
         try:
-            themed = addthemes(segtable, contentid, gettimeslotlen(contentid), title)
+            themed = addthemes(segtable, contentid, slotsec, title)
         except Exception as e:
             themed = ""
             print(f"buildday: ERROR: OP/ED for {title}: {e}")
         block = blockat(blocks, day, seasonname, start)
         if block and block.get("opid") and block["start"] == start:   # this airing opens its block
             try:
-                themed += addblockop(segtable, block["opid"], gettimeslotlen(contentid), title)
+                themed += addblockop(segtable, block["opid"], slotsec, title)
             except Exception as e:
                 print(f"buildday: ERROR: the block's OP before {title}: {e}")
         room = reserve.get(start, 0)
         if room:
-            slotlen = gettimeslotlen(contentid)
+            slotlen = slotsec
             if gettablelen(segtable) > slotlen - room + FRAME:
                 print(f"buildday: WARNING: no news after {title}: the programme leaves "
                       f"{max(0, slotlen - gettablelen(segtable)):.0f}s of commercials, the news needs {room}s")
                 nonews.add(start + int(slotlen) - room)
                 room = 0
         try:
-            insertcom(segtable, tags, tally, slotid=contentid, reserve=room)
+            insertcom(segtable, tags, tally, slotid=contentid, reserve=room, slotlen=slotsec)
         except (TypeError, IndexError) as e:
             print(f"buildday: no commercial breaks for {title}: {e}")
         logos = {}
@@ -3178,8 +3232,11 @@ def newsslots_for(blocks, day, seasonname, items):
             continue
         clash = None
         for start, stype, contentid, title, _ in items:
+            if start in _PAIRMEMBERS:
+                continue                               # built with the slot's first episode
             try:
-                end = start + int(gettimeslotlen(contentid) if contentid else
+                end = start + int(_PAIRS[start]["slot"] if start in _PAIRS else
+                                  gettimeslotlen(contentid) if contentid else
                                   (_ROWINFO.get(start) or {}).get("length") or 0)
             except Exception:
                 end = start

@@ -184,3 +184,7 @@ CREATE TABLE IF NOT EXISTS musicplays (
 -- at the block's end. NULL = the first such clip in the library, 0 = none
 ALTER TABLE plan ADD COLUMN IF NOT EXISTS signoffid INT NULL;
 ALTER TABLE plan ADD COLUMN IF NOT EXISTS signonid INT NULL;
+
+-- short shows: how many episodes air back to back in each of the show's slots (NULL = 1), e.g. two
+-- 11-minute episodes in a 30-minute slot, built as one slot with a break between them
+ALTER TABLE shows ADD COLUMN IF NOT EXISTS perslot SMALLINT NULL;

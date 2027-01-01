@@ -1909,6 +1909,8 @@ def main(argv):
     p.add_argument("timeslotlen", type=int, help="slot length in seconds, e.g. 1800")
     p.add_argument("category", help="schedule category it airs in, e.g. prime, kids (several: \"kids, cartoon\")")
     p.add_argument("--ads", metavar="CATEGORIES", help="ad categories: which commercials it plays (default any)")
+    p.add_argument("--per-slot", type=int, metavar="N", help="short shows: episodes aired back to back in each "
+                                                             "slot, e.g. 2 for 11-minute episodes in a 1800 slot")
 
     p = sub.add_parser("episodes", help="add every episode file in a folder and its subfolders "
                                         "(names parsed by guessit)")
@@ -2172,6 +2174,9 @@ def main(argv):
         sid = addshow(a.title, a.timeslotlen, a.category)
         if a.ads:
             dbexec("UPDATE shows SET adcats = %s WHERE id = %s", (catlist(a.ads) or None, sid))
+        if a.per_slot:
+            import schedule
+            dbexec("UPDATE shows SET perslot = %s WHERE id = %s", (schedule.perslotval(a.per_slot), sid))
         print("show id", sid)
     elif a.cmd == "episodes":
         if a.timeslotlen < 300:
