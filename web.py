@@ -49,7 +49,8 @@ VIDEO_EXT = {".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mpg", ".mpeg", ".vob", ".
              ".webm", ".flv", ".divx", ".ogm"}
 SEASONHUES = [205, 130, 45, 15, 280, 330, 170, 90]
 KINDS = {"commercial": "Commercials", "bumper": "Bumpers", "testcard": "Test card",
-         "op": "Openings (OP)", "ed": "Endings (ED)", "infomercial": "Infomercials", "musicvideo": "Music videos"}
+         "op": "Openings (OP)", "ed": "Endings (ED)", "infomercial": "Infomercials", "musicvideo": "Music videos",
+         "signoff": "Sign-offs", "signon": "Sign-ons"}
 OP_PLACES = {"before": "before part 1", "break": "before part 1, then a break", "cold": "after part 1 (cold open)"}
 ED_PLACES = {"after": "right after the last part", "final": "after the final break"}
 
@@ -762,7 +763,7 @@ def page_plan(r, n):
         rows += f"""<tr id="b{b['id']}"><td class="num dim">#{b['id']}</td>
 <td><div class="row" style="gap:6px">{dayboxes('', b['days'], fid)}</div></td>
 <td><input name="start" class="xs" form="{fid}" value="{hm(b['start'])}"> - <input name="end" class="xs" form="{fid}" value="{hm(b['end'])}"></td>
-<td><input name="category" class="m" list="cats" form="{fid}" value="{e(b['category'])}">{musicadtime(b, fid)}</td>
+<td><input name="category" class="m" list="cats" form="{fid}" value="{e(b['category'])}">{musicadtime(b, fid)}{darkclips(b, fid)}</td>
 <td><input name="adcats" class="s" list="fcats" form="{fid}" value="{e(b['adcats'])}" placeholder="any"></td>
 <td>{themeselect("opid", "op", b.get("opid")).replace('<select name="opid">', f'<select name="opid" form="{fid}">')}</td>
 <td><input name="news" class="xs" form="{fid}" value="{b.get('news') or ''}" placeholder="none" title="Seconds of news at the end of the block (90 is usual); empty for none"></td>
@@ -811,7 +812,12 @@ News: seconds of news at the end of the block (90 is usual). The channel's newes
 the slot play instead. The block's last show gives up that time from its commercials.<br>
 Music: category <i>music</i> plays music videos (<i>music:80s</i>: only those in category 80s), packed into half
 hours with the commercials at the end of each. Their commercial time is the channel's usual (what its shows'
-slots leave after the programme{usualnote}) unless set on the block, in minutes per half hour.</p></div>
+slots leave after the programme{usualnote}) unless set on the block, in minutes per half hour.<br>
+Dark: category <i>dark</i> takes the channel off the air: the block's sign-off clip, then snow and hiss, then its
+sign-on clip ending at the block's end (both optional; add them under Library &rarr; Sign-offs / Sign-ons).
+<i>dark:black</i>, <i>dark:bars</i> (colour bars and tone) or <i>dark:testcard</i> (the library's test card) show
+something else. A dark block to 24:00 that carries on at 00:00 the next day plays neither clip at midnight.
+No commercials air in it, and the stream keeps running, so boxes stay tuned.</p></div>
 <h2>Add a block</h2><div class="panel"><form method="post" action="/plan/{ch}/add" class="row">
 <div class="row" style="gap:6px">{dayboxes('', [])}</div>
 <label>From<input name="start" class="xs" placeholder="06:00" required></label>
@@ -821,11 +827,29 @@ slots leave after the programme{usualnote}) unless set on the block, in minutes 
 <label>OP {themeselect("opid", "op", None)}</label>
 <label title="Seconds of news at the end of the block (90 is usual); empty for none">News (s)<input name="news" class="xs" placeholder="none"></label>
 <label title="Music blocks only: minutes of commercials in each half hour (e.g. 4 or 4:30); empty for the channel's usual">Music: ad min/½h<input name="adtime" class="xs" placeholder="usual"></label>
+<label title="Dark blocks only: played at the start of the block">Dark: sign-off {signselect("signoff", None)}</label>
+<label title="Dark blocks only: ends the block, just before the next programme">sign-on {signselect("signon", None)}</label>
 <label>Season{seasonselect(snames, None)}</label><button class="go">Add</button></form>
 <p class="dim small">Times are HH:MM, 24-hour; use 24:00 for midnight at the end of the day.</p></div>
-{gapnote}{gen}{datalist("cats", cats + ["movie", "infomercials", "music"] + ["movie:" + c for c in moviecats()]
+{gapnote}{gen}{datalist("cats", cats + ["movie", "infomercials", "music", "dark", "dark:black", "dark:bars", "dark:testcard"] + ["movie:" + c for c in moviecats()]
                          + ["music:" + c for c in musiccats()] + ["mix:" + c for c in cats])}{datalist("fcats", adcats)}"""
     return layout(f"Plan {ch}", body, "channels", r.msg)
+
+
+def signselect(kind, current, fid=None):
+    """A select for a dark block's sign-off or sign-on clip: the first in the
+    library (NULL), none (0) or a clip."""
+    sel = themeselect(kind, kind, current, inherit="first in library")
+    return sel.replace(f'<select name="{kind}">', f'<select name="{kind}" form="{fid}">') if fid else sel
+
+
+def darkclips(b, fid):
+    """A dark block's sign-off and sign-on, for its row on the plan page."""
+    if S.darkcat(b["category"]) is False:
+        return ""
+    return (f'<div class="small dim" style="margin-top:4px">sign-off {signselect("signoff", b.get("signoffid"), fid)}'
+            f'</div><div class="small dim" style="margin-top:4px">sign-on {signselect("signon", b.get("signonid"), fid)}'
+            f'</div>')
 
 
 def musicadtime(b, fid):
@@ -845,7 +869,8 @@ def post_plan_add(r, n):
     except SystemExit as ex:
         back(f"/plan/{n}", False, str(ex))
     ok, out, _ = call(S.planadd, int(n), days, f"{r.f('start')}-{r.f('end')}", r.f("category"),
-                      r.f("season") or None, r.f("adcats"), r.f("opid"), r.f("news"), r.f("adtime"))
+                      r.f("season") or None, r.f("adcats"), r.f("opid"), r.f("news"), r.f("adtime"),
+                      r.f("signoff"), r.f("signon"))
     back(f"/plan/{n}", ok, out, "Block added.")
 
 
@@ -857,7 +882,8 @@ def post_plan_edit(r, n, bid):
     season = r.f("season")
     ok, out, _ = call(S.planedit, int(n), int(bid), days, f"{r.f('start')}-{r.f('end')}",
                       r.f("category") or None, season or None, not season, r.f("adcats"), r.f("opid"),
-                      r.f("news"), r.f("adtime"))
+                      r.f("news"), r.f("adtime"), r.f("signoff") if "signoff" in r.form else None,
+                      r.f("signon") if "signon" in r.form else None)
     back(f"/plan/{n}", ok, out, f"Block #{bid} saved.")
 
 
@@ -1023,7 +1049,7 @@ def page_library(r):
         counts = {t: L.dbquery("SELECT COUNT(*), SUM(CASE WHEN segments = 'autogen' THEN 1 ELSE 0 END) "
                                "FROM content WHERE type = %s", (t,))[0]
                   for t in ("show", "movie", "commercial", "bumper", "testcard", "op", "ed", "infomercial",
-                            "musicvideo")}
+                            "musicvideo", "signoff", "signon")}
         nocrop = L.dbquery("SELECT COUNT(*) FROM content WHERE cropw IS NULL OR cropw = 0")[0][0]
         nofp = L.dbquery("SELECT COUNT(*) FROM content WHERE type = 'commercial' AND "
                          "(fingerprint IS NULL OR fingerprint = '')")[0][0]
@@ -1036,7 +1062,9 @@ def page_library(r):
              ("/fillers/testcard", counts["testcard"][0], "test cards", None),
              ("/fillers/op", counts["op"][0], "openings (OP)", None), ("/fillers/ed", counts["ed"][0], "endings (ED)", None),
              ("/fillers/infomercial", counts["infomercial"][0], "infomercials", None),
-             ("/fillers/musicvideo", counts["musicvideo"][0], "music videos", None)]
+             ("/fillers/musicvideo", counts["musicvideo"][0], "music videos", None),
+             ("/fillers/signoff", counts["signoff"][0], "sign-offs", None),
+             ("/fillers/signon", counts["signon"][0], "sign-ons", None)]
     cardhtml = "".join(f'<a class="card" href="{u}"><b>{n or 0}</b>{t}'
                        + (f'<div class="warn small">{p} breaks pending</div>' if p else "") + "</a>"
                        for u, n, t, p in cards)
@@ -1563,6 +1591,7 @@ def page_fillers(r, kind):
     body = f"""<div class="crumbs"><a href="/library">Library</a></div><h1>{KINDS[kind]}</h1>{filt}
 <p class="dim">{len(rows)} clip{'s' if len(rows) != 1 else ''}, {A._mmss(total)} in total.
 {'<a href="/splitcoms">Split a compilation into commercials…</a>' if kind == 'commercial' else ''}</p>
+{'<p class="dim small">Played by dark plan blocks (category <i>dark</i>: the channel goes off the air). A sign-off plays at the start of the block, a sign-on ends it just before the next programme. Each block uses the one picked on the plan page, or the first one here.</p>' if kind in ('signoff', 'signon') else ''}
 {'<p class="dim small">Give a clip to a show on the show&#39;s page; an episode or movie can use another one (or none) on its own page. Set the segments to the part of the file to play, e.g. the opening of episode 1.</p>' if kind in ('op', 'ed') else ''}
 <div class="panel"><table><tr><th></th><th class="num">id</th><th>title / file</th><th class="num">length</th><th>category</th>{'<th>wider than 4:3</th>' if kind == 'musicvideo' else ''}<th>notes</th>{'<th>used by</th>' if kind in ('op', 'ed') else ''}</tr>
 {t or '<tr><td colspan=6 class=dim>none</td></tr>'}</table></div>
@@ -1570,7 +1599,7 @@ def page_fillers(r, kind):
 <h2>Add one</h2><div class="panel"><form method="post" action="/fillers/{kind}/add" class="row">
 <label>File<input name="file" class="l" value="{e(pick)}" required></label>
 <a class="btn" href="/browse?back={q('/fillers/' + kind)}&dir={q(os.path.dirname(pick) if pick else '')}">Browse…</a>
-<label>Title<input name="title" class="m"{' placeholder="e.g. Littl Bits opening"' if kind in ('op', 'ed') else ' placeholder="Artist - Title (default: from its tags or name)"' if kind == 'musicvideo' else ''}></label>
+<label>Title<input name="title" class="m"{' placeholder="e.g. Littl Bits opening"' if kind in ('op', 'ed') else ' placeholder="e.g. WXYZ 1985 sign-off"' if kind in ('signoff', 'signon') else ' placeholder="Artist - Title (default: from its tags or name)"' if kind == 'musicvideo' else ''}></label>
 <label>Segments<input name="segments" class="m" placeholder="whole file"></label>
 {'<label>Category<input name="category" class="s" list="fcats"></label>' if kind in ('commercial', 'musicvideo') else ''}
 {'<label>Slot (minutes)<input name="slot" class="xs" placeholder="auto"></label><label>Description<input name="description" class="l"></label>' if kind == 'infomercial' else ''}
@@ -3394,7 +3423,13 @@ def page_status(r):
         for b in pl:
             mc = S.moviecat(b["category"])
             mu = S.musiccat(b["category"])
-            if mu is not False:
+            mx = S.mixcat(b["category"])
+            if S.darkcat(b["category"]) is not False:
+                pass                                  # off the air: needs nothing from the library
+            elif mx is not False:
+                if mx.lower() not in {c.lower() for c in cats}:
+                    notes.append(f"block #{b['id']}: no shows in {mx!r}")
+            elif mu is not False:
                 if not musiccount or (mu and mu not in musiccats_):
                     notes.append(f"block #{b['id']}: no music videos" + (f" in {mu!r}" if mu else ""))
             elif S.isinfoblock(b["category"]):

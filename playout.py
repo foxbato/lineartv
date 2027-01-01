@@ -1347,19 +1347,46 @@ def _mkpart(inputfile, outputfile, start, end, frames, samples, filters, track, 
     return True
 
 
-def mkblack(outputfile, length, encoder=None):
-    """A clip of black with silence, `length` seconds (whole frames), in the
-    same format as every other clip (720x480 59.94, PCM stereo 48 kHz)."""
+# Clips made from nothing (segtable rows with no content id): black with
+# silence, snow with hiss (a channel off the air), colour bars with 1 kHz tone.
+GEN_KINDS = ("black", "snow", "bars")
+# snow doesn't compress: capped so the stream stays well within a box's network
+SNOW_MAXRATE = "6M"
+GEN_VERSION = 1          # bump when the snow or bars recipe changes (cached clips are made again)
+
+
+def _gensources(kind, secs):
+    """The lavfi video and audio sources and the video filter for a made clip."""
+    if kind == "snow":
+        # black-and-white noise on grey, made at a third of the width and half
+        # the height and stretched: coarse enough grain to survive the bitrate
+        # cap, smeared sideways as on a set with no station tuned in
+        return (f"color=c=0x787878:s=240x240:r=60000/1001:d={secs:.3f}",
+                "anoisesrc=color=white:amplitude=0.12:sample_rate=48000",
+                "noise=c0s=100:c0f=t+u,eq=contrast=1.4,scale=720:480:flags=bilinear,")
+    if kind == "bars":
+        return (f"smptebars=s=720x480:r=60000/1001:d={secs:.3f}",
+                "sine=frequency=1000:sample_rate=48000", "")      # 1 kHz at -18 dBFS
+    return (f"color=c=black:s=720x480:r=60000/1001:d={secs:.3f}",
+            "anullsrc=channel_layout=stereo:sample_rate=48000", "")
+
+
+def mkblack(outputfile, length, encoder=None, kind="black"):
+    """A clip of black with silence (or snow with hiss, or colour bars and
+    tone: kind, see GEN_KINDS), `length` seconds (whole frames), in the same
+    format as every other clip (720x480 59.94, PCM stereo 48 kHz)."""
     encoder = encoder or VIDEO_ENCODER
     frames = max(1, round(length / FRAME))
     samples = round(frames * FRAME * 48000)
+    vsrc, asrc, vpre = _gensources(kind, frames * FRAME + 1)
+    cap = ['-maxrate', SNOW_MAXRATE, '-bufsize', SNOW_MAXRATE] if kind == "snow" else []
     cmd = ['ffmpeg', '-hide_banner', '-nostdin', '-y',
-           '-f', 'lavfi', '-i', f'color=c=black:s=720x480:r=60000/1001:d={frames * FRAME + 1:.3f}',
-           '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000',
+           '-f', 'lavfi', '-i', vsrc,
+           '-f', 'lavfi', '-i', asrc,
            '-map', '0:v', '-map', '1:a',
-           '-vf', f'format=yuv420p,{SD_COLOR},setpts=PTS-STARTPTS', '-frames:v', str(frames),
-           '-af', f"atrim=end_sample={samples},asetpts=PTS-STARTPTS",
-           *VIDEO_ENC[encoder], *SD_COLOR_TAGS,
+           '-vf', f'{vpre}format=yuv420p,{SD_COLOR},setpts=PTS-STARTPTS', '-frames:v', str(frames),
+           '-af', f"aformat=channel_layouts=stereo,atrim=end_sample={samples},asetpts=PTS-STARTPTS",
+           *VIDEO_ENC[encoder], *cap, *SD_COLOR_TAGS,
            '-c:a', 's302m', '-ac', '2', '-strict', '-2',
            '-aspect', ar, '-muxdelay', '0', '-muxpreload', '0', outputfile]
     os.makedirs(os.path.dirname(outputfile), exist_ok=True)
@@ -1368,14 +1395,14 @@ def mkblack(outputfile, length, encoder=None):
         result = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL,
                                 timeout=MKPART_MIN_SECS)
     except subprocess.TimeoutExpired:
-        print(f"mkblack: ffmpeg took too long for {length:.2f}s of black; stopped it")
+        print(f"mkblack: ffmpeg took too long for {length:.2f}s of {kind}; stopped it")
         return False
     if result.returncode != 0:
         print("mkblack FAILED")
         print("\n".join(result.stderr.splitlines()[-20:]))
         if encoder != CPU_ENCODER and _encoderfailed(encoder, result.stderr):
             print(f"mkblack: the GPU encoder couldn't start; making it on the CPU ({CPU_ENCODER})", flush=True)
-            return mkblack(outputfile, length, CPU_ENCODER)
+            return mkblack(outputfile, length, CPU_ENCODER, kind)
         return False
     return True
 
@@ -1433,7 +1460,8 @@ def pruneclipcache(cachedir, days=CLIPCACHE_DAYS, keep=None):
 # builds hard-link it instead of encoding it again. Clips with the channel
 # logo aren't kept (it's placed per airing). Unused for SHARED_CACHE_DAYS,
 # a clip is deleted.
-SHARED_TYPES = ("commercial", "bumper", "testcard", "op", "ed", "black", "music")
+SHARED_TYPES = ("commercial", "bumper", "testcard", "op", "ed", "black", "music", "snow", "bars", "signoff",
+                "signon")
 SHARED_CACHE_DAYS = 14
 _SHARED = {"hits": 0, "made": 0}
 
@@ -1488,10 +1516,12 @@ def mkclips(channel, day, timeslot, segtable, reuse=None, logos=None):
     for clipnum, seg in enumerate(segtable):
         outputfile = (MEDIA_ROOT + "/ch" + chanstr(channel) + "/temp/" + day + "-"
                       + str(timeslot) + "-segment-" + str(clipnum).zfill(4) + ".ts")
-        black = seg[0] == "black"
+        black = seg[0] in GEN_KINDS                # made from nothing: no source file
         logo = None if black else logos.get(clipnum)
         if black:
-            key = ("black", seg[2].replace(" ", ""))
+            key = (seg[0], seg[2].replace(" ", ""))
+            if seg[0] != "black":
+                key += (("gen", GEN_VERSION),)      # made again when the snow or bars change
             recipe = resumekey(key)
             clipinfo = sourcepath = None
             present = True
@@ -1666,7 +1696,7 @@ def _finishjob(job, ok, reuse, done, queued, pipe=None, real=None):
         del queued[job["key"]]
     dupdone = job.get("dupdone", done)
     if not ok:
-        what = (f"{seg[2]} of black" if job["black"] else
+        what = (f"{seg[2]} of {seg[0]}" if job["black"] else
                 f"{seg[0]} #{seg[1]} {seg[2]} ({os.path.basename(job['sourcepath'])})")
         _dropfailed(outputfile, what)
         for clipnum, dup, recipe in job["dups"]:
@@ -2212,7 +2242,7 @@ def _cutjob(job):
     """Cut one queued clip (in a worker thread). True when it's made."""
     seg, outputfile = job["seg"], job["outputfile"]
     if job["black"]:
-        return mkblack(outputfile, getlen(seg[2].replace(" ", "")))
+        return mkblack(outputfile, getlen(seg[2].replace(" ", "")), kind=seg[0])
     _TL.comp = job["compfilter"]                 # this clip's composite filter, for buildfilters
     try:
         sourcepath, clipinfo = job["sourcepath"], job["clipinfo"]
@@ -2545,6 +2575,61 @@ def planrest(length):
     return table
 
 
+# A dark block's screen is made in chunks of this (whole frames), repeated by
+# linking as the test card is, so hours off the air encode one minute of it.
+DARK_CHUNK = 3600 * FRAME
+
+
+def plandark(screen, length):
+    """`length` seconds of a channel off the air: 'snow', 'black', 'bars' or
+    'testcard' (the library's test card; colour bars when there's none)."""
+    if screen == "testcard":
+        table = plantestcard(length)
+        if table:
+            return table
+        screen = "bars"
+    if screen not in GEN_KINDS:
+        screen = "snow"
+    n = int(length // DARK_CHUNK)
+    rest = length - n * DARK_CHUNK
+    table = [[screen, None, f"0.000-{DARK_CHUNK:.3f}"] for _ in range(n)]
+    if rest > FRAME / 2:
+        table.append([screen, None, f"0.000-{rest:.3f}"])
+    return table
+
+
+def signclip(block, kind):
+    """A dark block's sign-off or sign-on clip (kind 'signoff' / 'signon') as
+    (id, segment, length): the block's own, or when it has none set the first
+    one in the library; None for none (set to 0, or the library has none)."""
+    want = (block or {}).get(kind + "id")
+    if want == 0:
+        return None
+    clips = sorted(getfillers(kind))
+    if want:
+        pick = next((c for c in clips if c[0] == want), None)
+        if pick is None:
+            print(f"buildday: WARNING: the block's {kind} clip #{want} is missing; "
+                  f"{'using #' + str(clips[0][0]) if clips else 'none'} instead")
+        else:
+            return pick[:3]
+    return clips[0][:3] if clips else None
+
+
+def darkneighbour(channel, date, atstart):
+    """Does the channel stay dark across midnight? atstart: is the day before
+    dark up to midnight (so a dark slot at 00:00 is a carry-on: no sign-off);
+    else is the day after dark from 00:00 (no sign-on before midnight)."""
+    try:
+        other = date - timedelta(days=1) if atstart else date + timedelta(days=1)
+        rows = dayschedule(channel, other)
+    except Exception:
+        return False
+    if atstart:
+        return any(r["type"] == "dark" and r["start"] + (r["length"] or 0) >= DAYSECONDS for r in rows)
+    return any(r["type"] == "dark" and r["start"] == 0 for r in rows)
+
+
 TESTCARD_CHUNK = 120.0   # seconds: the test card is cut once to this, then repeated by linking
 
 
@@ -2780,6 +2865,45 @@ def _buildday1(channel, date):
             fillto(start + length, f"{i:03d}n", "the end of the news slot")
             print(f"buildday: {start // 3600:02d}:{(start % 3600) // 60:02d}:{start % 60:02d} news slot, {length}s "
                   f"(the newest newscast plays here; these commercials if there's none)")
+            continue
+        if stype == "dark":
+            info = _ROWINFO.get(start) or {}
+            nxt = next((x[0] for x in items[i + 1:] if x[0] > start), DAYSECONDS)
+            end = min(start + int(info.get("length") or 0) or nxt, nxt, DAYSECONDS)
+            block = blockat(blocks, day, seasonname, start)
+            try:
+                import schedule as _sched
+                screen = _sched.darkcat(slotcat or (block or {}).get("category"))
+            except Exception:
+                screen = None
+            screen = screen or "snow"
+            carryon = start == 0 and darkneighbour(channel, date, True)
+            carriedon = end >= DAYSECONDS and darkneighbour(channel, date, False)
+            off = None if carryon else signclip(block, "signoff")
+            on = None if carriedon else signclip(block, "signon")
+            if on and (off[2] if off else 0) + on[2] > end - start:
+                print(f"buildday: WARNING: {title}: the sign-on clip doesn't fit in the block too; left out")
+                on = None
+            if off and off[2] > end - start:
+                print(f"buildday: WARNING: {title}: the sign-off clip is longer than the block; left out")
+                off = None
+            if off:
+                pos += madelen(mkclips(channel, day, f"{i:03d}d", [["signoff", off[0], off[1]]], reuse))
+            target = end - (on[2] if on else 0)
+            for attempt in range(3):                   # whole frames: measure and top up
+                rest = target - pos
+                if rest < FRAME / 2:
+                    break
+                made = mkclips(channel, day, f"{i:03d}k{attempt}", plandark(screen, rest), reuse)
+                if not made:
+                    break
+                pos += madelen(made)
+            if on:
+                pos += madelen(mkclips(channel, day, f"{i:03d}s", [["signon", on[0], on[1]]], reuse))
+            hm = lambda t: f"{int(t) // 3600:02d}:{(int(t) % 3600) // 60:02d}"
+            print(f"buildday: {hm(start)}-{hm(end)} off the air ({screen}): "
+                  + ("carries on from yesterday" if carryon else f"sign-off #{off[0]}" if off else "no sign-off")
+                  + ", " + ("carries on into tomorrow" if carriedon else f"sign-on #{on[0]}" if on else "no sign-on"))
             continue
         if stype == "music":
             info = _ROWINFO.get(start) or {}

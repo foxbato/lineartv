@@ -605,6 +605,40 @@ def schedmusic(channel, weeks, days, blockstart, blockend, category):
                 ptr += length
 
 
+# A dark block: the channel goes off the air. The block's sign-off clip plays
+# at its start, then the screen chosen by the category (dark = snow, or
+# dark:snow, dark:black, dark:bars for colour bars and tone, dark:testcard
+# for the library's test card), and the sign-on clip ends at the block's end.
+# A block that runs to midnight and carries on in a dark block at 00:00 the
+# next day plays neither clip there (playout.darkpieces).
+DARK_SCREENS = {"snow": "snow", "static": "snow", "black": "black", "bars": "bars", "colorbars": "bars",
+                "colourbars": "bars", "tone": "bars", "testcard": "testcard", "test card": "testcard",
+                "testcards": "testcard", "card": "testcard"}
+DARK_DEFAULT = "snow"
+DARK_TITLE = "Off the Air"
+
+
+def darkcat(category):
+    """For a dark block: its screen ('snow', 'black', 'bars' or 'testcard';
+    None when the name after dark: isn't one of those). False if it isn't a
+    dark block."""
+    c = (category or "").strip().lower()
+    if c in ("dark", "off", "offair", "off air", "off the air"):
+        return DARK_DEFAULT
+    if c.startswith("dark:"):
+        return DARK_SCREENS.get(c[5:].strip().replace("-", "").replace("_", ""), DARK_SCREENS.get(c[5:].strip()))
+    return False
+
+
+def scheddark(channel, weeks, days, blockstart, blockend, category):
+    """One 'Off the Air' row for the whole block each day; the day build lays
+    out the sign-off, the screen and the sign-on inside it."""
+    for week in weeks:
+        for day in days:
+            addsched(channel, week, blockstart, {"type": "dark", "showtitle": DARK_TITLE,
+                                                  "length": blockend - blockstart}, category, day=day)
+
+
 def mixcat(category):
     """For a mixed block ('mix:history'): 'history', the category whose shows'
     episodes it picks from. False if it isn't one."""
@@ -768,6 +802,8 @@ def _mkschedule(channel, weeks):
                 continue
         if isinfoblock(b["category"]):
             schedmovies(channel, bweeks, b["days"], b["start"], b["end"], b["category"], "infomercial")
+        elif darkcat(b["category"]) is not False:
+            scheddark(channel, bweeks, b["days"], b["start"], b["end"], b["category"])
         elif musiccat(b["category"]) is not False:
             schedmusic(channel, bweeks, b["days"], b["start"], b["end"], b["category"])
         elif mixcat(b["category"]) is not False:
@@ -869,11 +905,12 @@ def parsetimes(text):
 
 
 def planrows(channel):
-    rows = dbquery("SELECT id, days, starttime, endtime, category, season, adcats, opid, news, adtime FROM plan "
-                   "WHERE channel = %s ORDER BY starttime, id", (int(channel),))
+    rows = dbquery("SELECT id, days, starttime, endtime, category, season, adcats, opid, news, adtime, "
+                   "signoffid, signonid FROM plan WHERE channel = %s ORDER BY starttime, id", (int(channel),))
     return [{"id": r[0], "days": r[1].split(","), "start": int(r[2]), "end": int(r[3]),
              "category": r[4], "season": r[5] or None, "adcats": r[6] or "", "opid": r[7] or None,
-             "news": r[8] or None, "adtime": r[9] if r[9] is not None else None}
+             "news": r[8] or None, "adtime": r[9] if r[9] is not None else None,
+             "signoffid": r[10], "signonid": r[11]}
             for r in rows]
 
 
@@ -930,6 +967,38 @@ def blockop(value):
     return int(v)
 
 
+SIGN_KINDS = {"signoff": "sign-off", "signon": "sign-on"}
+
+
+def blocksign(value, kind):
+    """A dark block's sign-off or sign-on clip from what was typed: None for
+    the first one in the library ('', auto), 0 for none (0, none, off), or a
+    clip id of that type. SystemExit if it isn't."""
+    label = SIGN_KINDS[kind]
+    v = str(value).strip().lower() if value is not None else ""
+    if v in ("", "auto", "default", "first"):
+        return None
+    if v in ("0", "none", "no", "off"):
+        return 0
+    if not v.isdigit():
+        raise SystemExit(f"{label}: give the {label} clip's number (or auto / none), not {value!r}")
+    row = dbquery("SELECT type FROM content WHERE id = %s", (int(v),))
+    if not row:
+        raise SystemExit(f"{label}: no library item #{v}")
+    if row[0][0] != kind:
+        raise SystemExit(f"{label}: #{v} is a {row[0][0]}, not a {label} clip")
+    return int(v)
+
+
+def fmtsign(b):
+    """How a dark block's sign-off / sign-on read in the plan listing."""
+    if darkcat(b["category"]) is False:
+        return ""
+    def one(v):
+        return "first in library" if v is None else "none" if v == 0 else f"#{v}"
+    return f"  (sign-off {one(b.get('signoffid'))}, sign-on {one(b.get('signonid'))})"
+
+
 def fmtblock(b):
     season = f"  [{b['season']} only]" if b["season"] else ""
     ads = f"  (ads: {b['adcats']})" if b.get("adcats") else ""
@@ -938,7 +1007,7 @@ def fmtblock(b):
     adtime = (f"  ({b['adtime'] // 60}:{b['adtime'] % 60:02d} of commercials per half hour)"
               if b.get("adtime") is not None and musiccat(b["category"]) is not False else "")
     return (f"{fmtdays(b['days']):16} {fmt(b['start'])}-{fmt(b['end'])}  {b['category']}{season}{ads}{op}{news}"
-            f"{adtime}")
+            f"{adtime}{fmtsign(b)}")
 
 
 def planoverlaps(blocks):
@@ -971,6 +1040,15 @@ def plangaps(blocks):
 
 
 def checkcategory(category):
+    dark = darkcat(category)
+    if dark is not False:
+        if dark is None:
+            print(f"note: {category!r}: the screen after dark: isn't one of snow, black, bars, testcard; "
+                  f"it shows {DARK_DEFAULT}")
+        elif dark == "testcard" and not dbquery("SELECT id FROM content WHERE type = 'testcard'"):
+            print("note: there's no test card in the library yet, so that block shows colour bars "
+                  "(add one: addcontent.py testcard FILE)")
+        return
     mix = mixcat(category)
     if mix is not False:
         if not any(hascat(r[0], mix) for r in dbquery("SELECT category FROM shows WHERE timeslotlen > 0")):
@@ -1027,8 +1105,11 @@ def showplan(channel):
             print(f"     {fmtdays(days):16} {fmt(start)}-{fmt(end)}")
 
 
-def planadd(channel, days, times, category, season=None, adcats=None, opid=None, news=None, adtime=None):
+def planadd(channel, days, times, category, season=None, adcats=None, opid=None, news=None, adtime=None,
+            signoff=None, signon=None):
     days = parsedays(days)
+    signoff = blocksign(signoff, "signoff")
+    signon = blocksign(signon, "signon")
     opid = blockop(opid)
     news = blocknews(news)
     adtime = blockadtime(adtime)
@@ -1043,9 +1124,10 @@ def planadd(channel, days, times, category, season=None, adcats=None, opid=None,
                          "edit or remove that block first")
     newid = getmaxid("id", "plan")
     adcats = catlist(adcats) or None
-    dbexec("INSERT INTO plan (id, channel, days, starttime, endtime, category, season, adcats, opid, news, adtime) "
-           "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-           (newid, int(channel), ",".join(days), start, end, category, season, adcats, opid, news, adtime))
+    dbexec("INSERT INTO plan (id, channel, days, starttime, endtime, category, season, adcats, opid, news, adtime, "
+           "signoffid, signonid) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+           (newid, int(channel), ",".join(days), start, end, category, season, adcats, opid, news, adtime,
+            signoff, signon))
     checkcategory(category)
     checkadcats(adcats)
     return newid
@@ -1070,9 +1152,11 @@ def checkadcats(adcats):
 
 
 def planedit(channel, blockid, days=None, times=None, category=None, season=None, noseason=False, adcats=None,
-             opid=None, news=None, adtime=None):
+             opid=None, news=None, adtime=None, signoff=None, signon=None):
     """adcats: None leaves them as they are; '' clears them. opid: None leaves
-    the block's OP as it is; '' or 0 removes it; else an OP clip's id."""
+    the block's OP as it is; '' or 0 removes it; else an OP clip's id.
+    signoff/signon: None leaves them; '' or auto = the first in the library,
+    0/none = none, else a clip id."""
     blocks = planrows(channel)
     b = next((x for x in blocks if x["id"] == blockid), None)
     if b is None:
@@ -1096,15 +1180,19 @@ def planedit(channel, blockid, days=None, times=None, category=None, season=None
         b["news"] = blocknews(news)
     if adtime is not None:
         b["adtime"] = blockadtime(adtime)
+    if signoff is not None:
+        b["signoffid"] = blocksign(signoff, "signoff")
+    if signon is not None:
+        b["signonid"] = blocksign(signon, "signon")
     clashes = [c for c in planoverlaps(blocks) if b in c[:2]]
     if clashes:
         a, o, d = clashes[0]
         other = o if a is b else a
         raise SystemExit(f"that would overlap #{other['id']} {fmtblock(other)} on {fmtdays(d)}")
     dbexec("UPDATE plan SET days = %s, starttime = %s, endtime = %s, category = %s, season = %s, adcats = %s, "
-           "opid = %s, news = %s, adtime = %s WHERE id = %s",
+           "opid = %s, news = %s, adtime = %s, signoffid = %s, signonid = %s WHERE id = %s",
            (",".join(b["days"]), b["start"], b["end"], b["category"], b["season"], b["adcats"] or None, b["opid"],
-            b["news"], b["adtime"], blockid))
+            b["news"], b["adtime"], b["signoffid"], b["signonid"], blockid))
     checkcategory(b["category"])
     if adcats:
         checkadcats(b["adcats"])
@@ -1563,7 +1651,9 @@ def main(argv):
     q.add_argument("category", help="show category, 'movie' (any movie), 'movie:NAME' (only movies in category "
                                     "NAME), 'infomercials', 'music' (music videos, packed into half hours) / "
                                     "'music:NAME' (only those in category NAME), or 'mix:NAME' (episodes picked "
-                                    "at random from all the shows in category NAME together)")
+                                    "at random from all the shows in category NAME together), or 'dark' "
+                                    "(off the air: sign-off, snow, sign-on; dark:black, dark:bars or "
+                                    "dark:testcard for another screen)")
     q.add_argument("--season", help="only in this season (see: schedule.py seasons list CHANNEL)")
     q.add_argument("--ads", metavar="CATEGORIES",
                    help="commercials to play, e.g. kids, 'kids, toys', or -beer to leave beer out "
@@ -1574,6 +1664,10 @@ def main(argv):
                                                      "channel's newest newscast plays there")
     q.add_argument("--ad-time", metavar="MINUTES", help="music blocks: commercial time per half hour, e.g. 4 or "
                                                         "4:30 (default: the channel's usual)")
+    q.add_argument("--sign-off", metavar="CLIPID", help="dark blocks: the sign-off clip played at the start "
+                                                        "(default: the first in the library; none for none)")
+    q.add_argument("--sign-on", metavar="CLIPID", help="dark blocks: the sign-on clip that ends the block "
+                                                       "(default: the first in the library; none for none)")
     q = psub.add_parser("edit", help="change a block")
     q.add_argument("channel", type=int)
     q.add_argument("blockid", type=int)
@@ -1587,6 +1681,9 @@ def main(argv):
     q.add_argument("--news", metavar="SECONDS", help="the block's news slot at its end (on = 90 s; off: none)")
     q.add_argument("--ad-time", metavar="MINUTES", help="music blocks: commercial time per half hour "
                                                         "(usual: the channel's usual)")
+    q.add_argument("--sign-off", metavar="CLIPID", help="dark blocks: the sign-off clip (auto: the first in "
+                                                        "the library; none for none)")
+    q.add_argument("--sign-on", metavar="CLIPID", help="dark blocks: the sign-on clip (auto / none)")
     q = psub.add_parser("remove", help="remove a block")
     q.add_argument("channel", type=int)
     q.add_argument("blockid", type=int)
@@ -1673,13 +1770,14 @@ def main(argv):
     if a.cmd == "plan":
         if a.plancmd == "add":
             try:
-                planadd(a.channel, a.days, a.times, a.category, a.season, a.ads, a.op, a.news, a.ad_time)
+                planadd(a.channel, a.days, a.times, a.category, a.season, a.ads, a.op, a.news, a.ad_time,
+                        a.sign_off, a.sign_on)
             except ValueError as e:
                 raise SystemExit(str(e))
         elif a.plancmd == "edit":
             try:
                 planedit(a.channel, a.blockid, a.days, a.times, a.category, a.season, a.no_season, a.ads, a.op,
-                         a.news, a.ad_time)
+                         a.news, a.ad_time, a.sign_off, a.sign_on)
             except ValueError as e:
                 raise SystemExit(str(e))
         elif a.plancmd == "remove":

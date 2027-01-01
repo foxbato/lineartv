@@ -1782,16 +1782,18 @@ def listsummary():
     print(f"  {shows:6} show{'' if shows == 1 else 's'}")
     for ctype, label in (("show", "episodes"), ("movie", "movies"), ("commercial", "commercials"),
                          ("bumper", "bumpers"), ("testcard", "test cards"), ("op", "openings"), ("ed", "endings"),
-                         ("infomercial", "infomercials"), ("musicvideo", "music videos")):
+                         ("infomercial", "infomercials"), ("musicvideo", "music videos"),
+                         ("signoff", "sign-offs"), ("signon", "sign-ons")):
         n = dbquery("SELECT COUNT(*) FROM content WHERE type = %s", (ctype,))[0][0]
         pending = dbquery("SELECT COUNT(*) FROM content WHERE type = %s AND segments = 'autogen'",
                           (ctype,))[0][0]
         if n == 1:
             label = {"episodes": "episode", "movies": "movie", "commercials": "commercial",
                      "bumpers": "bumper", "test cards": "test card", "openings": "opening",
-                     "endings": "ending", "infomercials": "infomercial", "music videos": "music video"}[label]
+                     "endings": "ending", "infomercials": "infomercial", "music videos": "music video",
+                     "sign-offs": "sign-off", "sign-ons": "sign-on"}[label]
         print(f"  {n:6} {label}" + (f"  ({pending} with breaks pending)" if pending else ""))
-    print("\nMore detail: addcontent.py list shows|episodes SHOWID|movies|commercials|bumpers|testcard|op|ed")
+    print("\nMore detail: addcontent.py list shows|episodes SHOWID|movies|commercials|bumpers|testcard|op|ed|signoff|signon")
 
 
 def listshows(category=None):
@@ -1861,7 +1863,7 @@ def listfillers(ctype, category=None):
         rows = dbquery("SELECT id, segments, category, sourcepath FROM content "
                        "WHERE type = %s ORDER BY sourcepath, id", (ctype,))
     if not rows:
-        print(f"no {({'testcard': 'test card', 'musicvideo': 'music video'}.get(ctype, ctype))}s" + (f" in category {category!r}" if category else ""))
+        print(f"no {({'testcard': 'test card', 'musicvideo': 'music video', 'signoff': 'sign-off', 'signon': 'sign-on'}.get(ctype, ctype))}s" + (f" in category {category!r}" if category else ""))
         return
     total = 0
     print(f"{'id':>6}  {'length':>7}  {'category':12} file")
@@ -1878,7 +1880,7 @@ def listfillers(ctype, category=None):
                 pass
         print(f"{cid:>6}  {_mmss(length) if length else '-':>7}  {(cat or '')[:12]:12} "
               f"{os.path.basename(path or '')}{at}" + (f"  [{', '.join(notes)}]" if notes else ""))
-    label = {"testcard": "test card"}.get(ctype, ctype)
+    label = {"testcard": "test card", "signoff": "sign-off", "signon": "sign-on"}.get(ctype, ctype)
     print(f"{len(rows)} {label}{'' if len(rows) == 1 else 's'}, {_mmss(total)} in total")
 
 
@@ -1972,11 +1974,13 @@ def main(argv):
                            ("bumper", "add a bumper (fills gaps after commercials)"),
                            ("testcard", "add the test card (fills what's left, cut to size)"),
                            ("op", "add an OP (opening theme) clip; give it to shows with 'themes'"),
-                           ("ed", "add an ED (ending theme) clip; give it to shows with 'themes'")):
+                           ("ed", "add an ED (ending theme) clip; give it to shows with 'themes'"),
+                           ("signoff", "add a station sign-off clip (played before a dark plan block)"),
+                           ("signon", "add a station sign-on clip (played at the end of a dark plan block)")):
         p = sub.add_parser(kind, help=helptext)
         p.add_argument("file")
         p.add_argument("--segments", default=None, help="default: the whole file")
-        if kind in ("op", "ed"):
+        if kind in ("op", "ed", "signoff", "signon"):
             p.add_argument("--title", default=None)
         if kind == "commercial":
             p.add_argument("--category", default=None)
@@ -1998,7 +2002,7 @@ def main(argv):
     g = p.add_mutually_exclusive_group()
     g.add_argument("--show", type=int, metavar="ID")
     g.add_argument("--id", type=int, metavar="CONTENTID", help="one episode, movie or clip (overrides its show)")
-    p.add_argument("--type", choices=["show", "movie", "commercial", "bumper", "testcard", "op", "ed", "infomercial",
+    p.add_argument("--type", choices=["show", "movie", "commercial", "bumper", "testcard", "op", "ed", "signoff", "signon", "infomercial",
                                        "musicvideo"], help="every item of this kind (e.g. --type musicvideo)")
     p.add_argument("--category", help="with --type: only those in this category (e.g. --category 80s)")
     p.add_argument("--dry-run", action="store_true", help="with --type: say how many it would set")
@@ -2100,7 +2104,7 @@ def main(argv):
     p = sub.add_parser("autocrop", help="detect black borders and set crop values")
     p.add_argument("--id", type=int, action="append", help="only this content id (repeatable)")
     p.add_argument("--show", type=int, help="only this show's episodes")
-    p.add_argument("--type", choices=["show", "movie", "commercial", "bumper", "testcard", "op", "ed", "infomercial",
+    p.add_argument("--type", choices=["show", "movie", "commercial", "bumper", "testcard", "op", "ed", "signoff", "signon", "infomercial",
                                        "musicvideo"],
                    help="only this kind of content")
     p.add_argument("--force", action="store_true", help="also redo items that already have crop values")
@@ -2109,7 +2113,7 @@ def main(argv):
     p = sub.add_parser("list", help="show what's in the library")
     p.add_argument("what", nargs="?", default="summary",
                    choices=["summary", "shows", "episodes", "movies", "commercials", "bumpers", "testcard", "op", "ed",
-                            "infomercials", "musicvideos"])
+                            "signoff", "signon", "infomercials", "musicvideos"])
     p.add_argument("showid", nargs="?", type=int, help="for 'episodes': the show's id")
     p.add_argument("--category", help="for shows, commercials and music videos: only this category")
 
@@ -2160,6 +2164,7 @@ def main(argv):
             listfillers("musicvideo", a.category)
         else:
             listfillers({"bumpers": "bumper", "testcard": "testcard", "op": "op", "ed": "ed",
+                         "signoff": "signoff", "signon": "signon",
                          "infomercials": "infomercial"}[a.what])
         return 0
 
@@ -2198,7 +2203,7 @@ def main(argv):
     elif a.cmd == "musicvideo":
         cid = addmusicvideo(a.file, a.category, a.title, a.year)
         print(f"music video #{cid}: {dbquery('SELECT title FROM content WHERE id = %s', (cid,))[0][0]}")
-    elif a.cmd in ("commercial", "bumper", "testcard", "op", "ed"):
+    elif a.cmd in ("commercial", "bumper", "testcard", "op", "ed", "signoff", "signon"):
         category = getattr(a, "category", None)
         print("content id", addfiller(a.cmd, a.file, a.segments, category, *crop(), title=getattr(a, "title", None)))
     elif a.cmd == "themes":

@@ -178,3 +178,9 @@ CREATE TABLE IF NOT EXISTS musicplays (
   KEY (channel, contentid),
   KEY (channel, airdate)
 );
+
+-- dark blocks (plan category dark or dark:snow|black|bars|testcard): the channel goes off the air.
+-- The sign-off clip (content type 'signoff') plays at the start, the sign-on clip ('signon') ends
+-- at the block's end. NULL = the first such clip in the library, 0 = none
+ALTER TABLE plan ADD COLUMN IF NOT EXISTS signoffid INT NULL;
+ALTER TABLE plan ADD COLUMN IF NOT EXISTS signonid INT NULL;

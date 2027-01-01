@@ -9,6 +9,7 @@ Run your own retro cable TV channels from a video library: shows, movies, commer
 - **Picture.** Borders and frame graphics around the picture are cropped automatically. Full-frame 16:9 parts, such as an uploader's intro, can be cut. Pictures wider than 4:3 are letterboxed, centre-cut or squeezed. A channel logo ("bug") can be shown.
 - **Music video channels.** Music videos (added from a folder, titled *Artist - Title* from their tags or file names, with categories such as `80s` or `rock`) play in plan blocks with the category `music` (or `music:80s`, only those in 80s). Each half hour is videos back to back with the commercial break at its end; the commercial time is the channel's usual (what its shows' slots leave after the programme) unless the block sets its own. Each day file picks its videos fresh: the ones that have gone longest without airing on the channel first, so every video plays before any repeats, and the guide lists each half hour's videos once its day is built.
 - **Mixed blocks.** A plan block with the category `mix:history` picks every slot at random from the episodes of all the shows in category `history` together, each equally likely whatever its show or length, each once before any repeats, with a different line-up each day. Handy for documentaries of assorted lengths kept as shows by slot length ("History 30", "History 60"); a multi-part one airs its parts back to back.
+- **Going dark overnight.** A plan block with the category `dark` takes the channel off the air: the block's sign-off clip, then snow and hiss, then its sign-on clip ending just as the next programme starts. `dark:black`, `dark:bars` (colour bars and 1 kHz tone) or `dark:testcard` show something else. No commercials air in it, and the stream keeps running.
 - **Playlist channels.** A channel can simply play a list of clips over and over, in order or shuffled, with no time slots or commercials: library items, whole shows, or every video in a folder (new files join by themselves). The whole list is built once into one loop file that plays round and round, straight through midnight, and the guide lists every clip. Nothing is built again until the list changes; then only the clips it hasn't got are encoded.
 - **Scrambled channels.** A channel can be scrambled like an old premium cable channel seen without its box: the picture tears into rolling diagonal bands with a bright blanking bar, colour mostly gone and flashing back at wrong hues, and the sound is a muffled murmur under a sync buzz.
 - **Composite-friendly picture.** An optional composite filter (light or strong), per channel or per show, softens the picture very slightly for CRTs fed by composite or RF: less dot crawl on sharp cartoon outlines and less interlace flicker on thin lines.
@@ -118,3 +119,15 @@ python3 schedule.py generate 40 1 53
 ```
 
 The same is on the web interface: Library → music videos (with "Add a folder of them"), and the channel's plan page.
+
+## Going off the air overnight
+
+```
+python3 addcontent.py signoff "/tank/media/station/wxyz signoff 1985.mpg" --title "WXYZ sign-off"
+python3 addcontent.py signon "/tank/media/station/wxyz signon 1985.mpg" --title "WXYZ sign-on"
+python3 schedule.py plan add 12 daily 02:00-06:00 dark                     # snow between them
+python3 schedule.py plan add 12 sat 01:00-06:00 dark:bars --sign-on none   # bars and tone, no sign-on
+python3 schedule.py generate 12 1 53
+```
+
+A block uses its own sign-off and sign-on clips (`--sign-off ID`, `--sign-on ID`, or `none`), or the first of each in the library. To go dark across midnight, use two blocks, one to 24:00 and one from 00:00: the sign-off plays before midnight, the sign-on at the end of the second, and neither at midnight. The guide lists the block as "Off the Air". On the web interface: Library → Sign-offs / Sign-ons, and the plan page (category `dark`, with the clips in the block's row).

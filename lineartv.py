@@ -177,6 +177,12 @@ SQLITE_COLUMNS["plan"].append(("adtime", "INTEGER"))
 SQLITE_TABLES["musicplays"] = ("CREATE TABLE musicplays (channel INTEGER NOT NULL, contentid INTEGER NOT NULL, "
                                "airdate TEXT NOT NULL, start INTEGER NOT NULL)")
 
+# dark blocks (category dark / dark:SCREEN): the sign-off clip played at the
+# start and the sign-on clip at the end (content ids of type signoff/signon;
+# NULL = the first one in the library, 0 = none)
+SQLITE_COLUMNS["plan"].append(("signoffid", "INTEGER"))
+SQLITE_COLUMNS["plan"].append(("signonid", "INTEGER"))
+
 
 def sqliteupgrade(conn):
     """Add any table or column this version of the suite needs. Returns what it added."""
