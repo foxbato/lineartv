@@ -208,8 +208,25 @@ mp.register_script_message("tvchannel-tune", function(url)
 end)
 
 -- the watchdogs: a channel that doesn't start, or a picture that stops moving
+-- Reconnecting, without the bars first: a fresh connection usually plays
+-- at once; the start watchdog shows the bars if it doesn't
+local reconnectedat = -1000
+local function reconnect(why)
+    mp.msg.warn("tvchannel: " .. why .. "; reconnecting")
+    reconnectedat = mp.get_time()
+    load("stream")
+end
+
 mp.observe_property("time-pos", "number", function(_, pos)
     if showing == "stream" and pos and pos ~= lastpos then
+        -- the stream's timestamps count in 33 bits and start again from 0
+        -- every 26.5 hours; a player that was watching across it stalls, so
+        -- start afresh as soon as time jumps back
+        if lastpos and pos < lastpos - 30 then
+            reconnect(string.format("the stream's clock jumped back (%.0f -> %.0f s; it wraps every 26.5 hours)",
+                                    lastpos, pos))
+            return
+        end
         lastpos, movedat = pos, mp.get_time()
         setstatus("ok")
     end
@@ -224,8 +241,13 @@ mp.add_periodic_timer(1, function()
         mp.msg.warn("tvchannel: the channel hasn't started after " .. startwait .. " s; colour bars until it's sending")
         load("bars")
     elseif movedat ~= nil and now - movedat >= stallwait then
-        mp.msg.warn("tvchannel: the picture stopped for " .. stallwait .. " s; colour bars until it's back")
-        load("bars")
+        if now - reconnectedat > 60 then
+            -- first try a fresh connection (it clears most stalls at once)
+            reconnect("the picture stopped for " .. stallwait .. " s")
+        else
+            mp.msg.warn("tvchannel: the picture stopped for " .. stallwait .. " s again; colour bars until it's back")
+            load("bars")
+        end
     end
 end)
 
