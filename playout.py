@@ -3587,6 +3587,9 @@ def _client(handler):
     return who, agent
 
 
+MIDNIGHT_MIN_AGE = 300     # a connection this new (seconds) isn't closed at midnight
+
+
 def _makehandler(relay, channel):
     class Handler(BaseHTTPRequestHandler):
         def _guide(self, body=True):
@@ -3617,6 +3620,8 @@ def _makehandler(relay, channel):
             q = relay.add()
             who, agent = _client(self)
             began = time.monotonic()
+            day = time.localtime().tm_yday
+            midnight = False
             print(f"servechannel {channel}: {who} connected" + (f" [{agent}]" if agent else "")
                   + f" ({relay.count()} watching)", flush=True)
             try:
@@ -3630,6 +3635,18 @@ def _makehandler(relay, channel):
                 self.send_header("Connection", "close")
                 self.end_headers()
                 while not q.dead:
+                    # MPEG-TS timestamps wrap every 26.5 hours and FFmpeg only
+                    # keeps correcting a wrap until the clock gets back to just
+                    # before where the connection started, so a player
+                    # connected longer than that freezes for a moment. Every
+                    # connection is closed at midnight (this server's clock)
+                    # and the boxes reconnect at once: a second of black then,
+                    # never a freeze at a random time.
+                    if time.localtime().tm_yday != day:
+                        if time.monotonic() - began > MIDNIGHT_MIN_AGE:
+                            midnight = True
+                            break
+                        day = time.localtime().tm_yday
                     try:
                         data = q.get(timeout=1)
                     except queue.Empty:
@@ -3645,7 +3662,8 @@ def _makehandler(relay, channel):
             finally:
                 relay.remove(q)
                 why = ("disconnected (channel stopped)" if relay.closed.is_set() else
-                       "too slow, dropped" if q.dead else "disconnected")
+                       "too slow, dropped" if q.dead else
+                       "closed at midnight (the daily reconnect)" if midnight else "disconnected")
                 print(f"servechannel {channel}: {who} {why} after {fmtsecs(time.monotonic() - began)} "
                       f"({relay.count()} watching)", flush=True)
 

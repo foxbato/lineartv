@@ -84,7 +84,7 @@ With a remote (or a keyboard, or a USB receiver like a FLIRC) the box changes ch
 
 A channel can also play from somewhere other than the server: add `CH_50="http://..."` (any address mpv plays) to `tvchannel.conf`.
 
-A box reconnects to its stream once a day, at midnight by default (about a second of black). The stream's timestamps wrap every 26.5 hours, and a connection older than that freezes for a moment at whatever time it reaches that age. Set `RECONNECT=HH:MM` (or `off`) and `TIMEZONE=America/New_York` in `tvchannel.conf`: the Pi's clock is usually on UTC.
+The server closes every stream connection at midnight (its own clock) and the boxes reconnect at once, for about a second of black. MPEG-TS timestamps wrap every 26.5 hours, and a player connected longer than that freezes for a moment at a random time.
 
 From the command line (or a script, or over SSH): `sudo tvtune 12`, `sudo tvtune up`, `sudo tvtune down`. The number shows on screen, the channel is remembered, and a running remote and 7-segment display follow along.
 
