@@ -1336,6 +1336,8 @@ def detectcrop(path, samples=AUTOCROP_SAMPLES):
 
 
 SHOWCROP_MIN = 3        # episodes that must agree before their crop is lent to an unsure one
+SHOWCROP_SLACK = 8      # pixels: crops whose edges are all this close count as agreeing
+                        # (each episode is measured on its own, so soft picture edges vary a little)
 
 
 def showcrop(showid, fsize, exclude, pending=None, _sizes={}):
@@ -1358,14 +1360,33 @@ def showcrop(showid, fsize, exclude, pending=None, _sizes={}):
         votes[tuple(crop)] += 1
     if not votes:
         return None
-    crop, n = votes.most_common(1)[0]
     total = sum(votes.values())
+
+    def near(a, b):
+        return all(abs(p - q) <= SHOWCROP_SLACK for p, q in
+                   zip((a[2], a[3], a[2] + a[0], a[3] + a[1]), (b[2], b[3], b[2] + b[0], b[3] + b[1])))
+    # the crop with the most episodes within a few pixels of it (ties: more exact matches)
+    crop = max(votes, key=lambda c: (sum(v for d, v in votes.items() if near(c, d)), votes[c]))
+    group = {d: v for d, v in votes.items() if near(crop, d)}
+    n = sum(group.values())
+    crop = max(group, key=lambda d: group[d])            # lend the group's most common exact crop
     if n < SHOWCROP_MIN or n * 2 <= total:
         return None
     w, h, x, y = crop
     if x + w > fsize[0] or y + h > fsize[1]:
         return None
     return (w, h, x, y, n, total)
+
+
+def showcropvotes(showid, fsize, exclude):
+    """The crops a show's other episodes (same frame size) have, most
+    common first, for a message: '1456x1080 at 232,0 x23, ...'."""
+    votes = Counter()
+    for cid, path, w, h, x, y in dbquery("SELECT id, sourcepath, cropw, croph, cropx, cropy FROM content "
+                                         "WHERE showid = %s AND type = 'show' AND id <> %s", (showid, exclude)):
+        if w and path and os.path.exists(path) and (framesize(path) or (0, 0))[:2] == fsize[:2]:
+            votes[(w, h, x, y or 0)] += 1
+    return ", ".join(f"{w}x{h} at {x},{y} x{n}" for (w, h, x, y), n in votes.most_common(5)) or "none"
 
 
 def autocrop(ids=None, showid=None, ctype=None, force=False, dryrun=False):
@@ -1426,11 +1447,12 @@ def autocrop(ids=None, showid=None, ctype=None, force=False, dryrun=False):
                 dbexec("UPDATE content SET cropw = %s, croph = %s, cropx = %s, cropy = %s WHERE id = %s",
                        (w, h, x, y, cid))
             print(f"  {label}: unsure ({note}); used the show's usual crop {w}x{h} at {x},{y} "
-                  f"({n} of {total} episodes)")
+                  f"({n} of {total} episodes within {SHOWCROP_SLACK} pixels of it)")
         else:
             tally["unsure"] += 1
             print(f"  {label}: UNSURE - {note}; not enough of the show's other episodes (same frame "
-                  f"size, at least {SHOWCROP_MIN}, a clear majority) agree on a crop to use theirs: "
+                  f"size, at least {SHOWCROP_MIN}, a clear majority within {SHOWCROP_SLACK} pixels) agree on a "
+                  f"crop to use theirs (they have: {showcropvotes(sid, fsize, cid) if fsize else '?'}): "
                   "set it by hand if needed")
     print(("would set" if dryrun else "set") +
           f": {tally['crop']} cropped, {tally['none']} without borders"
