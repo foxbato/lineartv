@@ -151,7 +151,7 @@ mp.register_event("end-file", function(event)
         end
         if mp.get_time() - reconnectedat > 60 and mp.get_time() - loadedat > 60 then
             -- the server closed a connection that was playing (it does every
-            -- night at midnight): straight back, without the bars
+            -- night a second before midnight): straight back, without the bars
             reconnect("the stream ended (" .. why .. ")")
         else
             mp.msg.warn("tvchannel: the stream stopped (" .. why .. "); colour bars until it's back")
