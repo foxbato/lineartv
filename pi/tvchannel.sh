@@ -16,6 +16,8 @@ DRM_MODE=""
 HWDEC="v4l2m2m-copy"
 BARS="$SHARE/colorbars.png"
 RETRY=5
+RECONNECT="00:00"     # daily reconnect (local time, see TIMEZONE), or off
+TIMEZONE=""           # e.g. America/New_York; empty: the system's
 if [ -f "$CONF" ]; then
     # strip Windows line endings in case the file was edited on a PC
     # shellcheck source=/dev/null
@@ -141,6 +143,10 @@ MODEOPT=()
 AUDIOOPT=()
 [ "$MONO" = "1" ] && AUDIOOPT=(--af='lavfi=[pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1]')
 
+# the daily reconnect's time is the box's local time: TIMEZONE sets it
+# without changing the system's clock settings (the SD card may be read-only)
+[ -n "$TIMEZONE" ] && export TZ="$TIMEZONE"
+
 exec mpv --no-config \
     --vo=gpu --gpu-context=drm --drm-connector=Composite-1 "${MODEOPT[@]}" \
     --hwdec="$HWDEC" \
@@ -157,4 +163,5 @@ exec mpv --no-config \
     --script="$SHARE/tvchannel.lua" \
     --script-opts-append=tvchannel-stream="$URL" \
     --script-opts-append=tvchannel-bars="$BARS" \
-    --script-opts-append=tvchannel-retry="$RETRY"
+    --script-opts-append=tvchannel-retry="$RETRY" \
+    --script-opts-append=tvchannel-reconnect="$RECONNECT"

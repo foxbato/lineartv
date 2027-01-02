@@ -18,6 +18,9 @@
 --   retry   seconds between checks (default 5)
 --   start   seconds a channel has to start playing before it gets the bars (default 8)
 --   stall   seconds the picture may stand still before the bars (default 10)
+--   reconnect  HH:MM (the box's local time) to reconnect every day, so no
+--           connection runs into the stream clock's 26.5-hour limit at a
+--           random moment; "off" never (default 00:00)
 --   status  file saying whether the server can be reached, for tvremote's
 --           display (default /run/tvchannel/status): "err" while the stream's
 --           address can't be connected to at all, else "ok"
@@ -39,6 +42,7 @@ local every = tonumber(mp.get_opt("tvchannel-retry") or "") or 5
 local startwait = tonumber(mp.get_opt("tvchannel-start") or "") or 8
 local stallwait = tonumber(mp.get_opt("tvchannel-stall") or "") or 10
 local statusfile = mp.get_opt("tvchannel-status") or "/run/tvchannel/status"
+local dailyat = mp.get_opt("tvchannel-reconnect") or "00:00"
 local MINBYTES = 50000  -- a check counts the stream as back once this much arrives in 3 s
 
 local showing = nil     -- "stream", "bars" or "off" (standby): what mpv was last told to play
@@ -252,6 +256,30 @@ mp.add_periodic_timer(1, function()
 end)
 
 mp.add_periodic_timer(every, check)
+
+-- The daily reconnect. MPEG-TS timestamps wrap every 26.5 hours, and FFmpeg
+-- only keeps correcting a wrap until the stream's clock gets back to just
+-- before where the connection started: a connection older than about 26.5
+-- hours jumps back and freezes. Reconnecting once a day at a chosen time (a
+-- second of black) keeps every connection younger than that.
+local dailydone = nil
+if dailyat:match("^%d%d?:%d%d$") then
+    local hh, mm = dailyat:match("^(%d+):(%d+)$")
+    local want = string.format("%02d:%02d", tonumber(hh), tonumber(mm))
+    mp.add_periodic_timer(15, function()
+        local today = os.date("%Y-%m-%d")
+        if os.date("%H:%M") ~= want or dailydone == today then
+            return
+        end
+        dailydone = today
+        if showing == "stream" and mp.get_time() - loadedat > 300 then
+            reconnect(string.format("daily reconnect at %s (connected %.1f h)", want,
+                                    (mp.get_time() - loadedat) / 3600))
+        end
+    end)
+elseif dailyat ~= "off" then
+    mp.msg.error("tvchannel: tvchannel-reconnect should be HH:MM or off, not " .. dailyat)
+end
 
 setstatus("ok")
 
